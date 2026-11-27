@@ -11,11 +11,22 @@ and this project adheres to the
 - `--version` reads `HATH_BUILD_COMMIT` at compile time when set
 - Windows build support and `hs-hath-<version>-windows-x64.zip` release archives (Ctrl+C and Ctrl+Break trigger graceful shutdown; closing the console window exits immediately)
 - `Hath.Cache.FileStatus` module for cross-platform file status and mtime lookups
+- RPC failover between the `rpc_server_ip` servers, as in the official client
+- Image proxy from the H@H settings page, for cache misses, proxy tests and retried gallery downloads
+- `ETag`, `If-None-Match` (304) and single byte ranges for cached files; `Cache-Control` adds `immutable`
+- Filesystem backend: totals saved at shutdown and reused at start; SHA-1 check of a file last served over a week ago; `verify_cache` and `rescan_cache`
+- Official startup checks: refuse an empty cache with more than 20 static ranges, and a disk too small for the cache size
+- No caching while less than `diskremaining_bytes` (at least 100 MiB) would be left free; gallery downloads pause under `diskremaining_bytes` + 1000 MiB
 
 ### Changed
 - Release archives ship only `hs-hath` and `LICENSE` (build `migrate-to-r2` and `hath-bench` from source); Linux builds are static musl binaries for `amd64` and `arm64` without UPX
 - `unix` dependency is gated to non-Windows targets
 - Filesystem backend deletes blacklisted entries only if they are regular files
+- A failed login waits 5 s before exiting, 15 min on `FAIL_STARTUP_LOOP`
+- `FAIL_NOT_LOGGED_IN` from `still_alive` shuts down with exit status 1
+- Requests that miss the same file share one upstream download
+- Filesystem eviction works through the directory with the oldest file instead of rescanning the whole cache
+- Library: `Hath.Cache.Filesystem` exports `openFsCache` and `evict` instead of `newFsCache` and `sweep`; `startServer` returns an `ExitCode`; `ServerOptions` has `skipStartupVerify`; `toldToStop` returns `Maybe Stop`; `locateResource` takes the settings and `fetchFile` the image proxy
 
 ### Removed
 - `service/` (personal VPN/tunnel Dockerfile and compose file)

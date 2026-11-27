@@ -2,12 +2,19 @@
 
 module Main ( main ) where
 
+import           Data.String.Interpolate ( i )
+
 import           Database.SQLite.Simple ( withConnection )
 
 import           Hath.CLI               ( Options(..), applyOptionsToConfig, parseOptions )
 import           Hath.Cache.SQLite      ( VerificationStats(..), initializeDB, verifyAllFiles )
 import           Hath.Config            ( CacheBackend(..), ClientConfig(..), readClientConfig )
-import           Hath.RPC               ( clientLogin, getCertificate, runRPCIO, serverStat )
+import           Hath.RPC               ( clientLogin
+                                        , getCertificate
+                                        , loginFailure
+                                        , runRPCIO
+                                        , serverStat
+                                        )
 import           Hath.Server            ( ServerAction(GracefulShutdown)
                                         , ServerOptions(..)
                                         , needsRenewal
@@ -23,7 +30,7 @@ import           GHC.ConsoleHandler     ( Handler(Catch), installHandler )
 import           System.Posix           ( Handler(Catch), installHandler, sigINT, sigTERM )
 #endif
 
-import           UnliftIO               ( newTChanIO, writeTChan )
+import           UnliftIO               ( TChan, newTChanIO, readTChan, timeout, writeTChan )
 
 main :: IO ()
 main = do
@@ -39,18 +46,20 @@ main = do
   actions <- newTChanIO
   onStop $ atomically $ writeTChan actions GracefulShutdown
 
-  runRPCIO config serverStat >>= either (`giveUp` "RPC is not available, exiting...") pure
-  settings <- runRPCIO config clientLogin >>= either (`giveUp` "Unable to login, exiting...") pure
+  runRPCIO config serverStat
+    >>= either (\e -> giveUp actions 5 [i|RPC is not available (#{e}), exiting...|]) pure
+  settings <- runRPCIO config clientLogin >>= either (uncurry (giveUp actions) . loginFailure) pure
   certs <- runRPCIO config getCertificate
-    >>= either (`giveUp` "Unable to fetch certs, exiting...") pure
+    >>= either (\e -> giveUp actions 5 [i|Unable to fetch certs (#{e}), exiting...|]) pure
   now <- serverNow
   when (needsRenewal now (fst certs)) $ do
     putStrLn "The certificate from the server expires within a day; try again later."
     exitFailure
-  startServer
+  exitWith =<< startServer
     config
     ServerOptions { disableRateLimit  = optDisableRateLimit options
                   , trustProxyHeaders = optTrustProxyHeaders options
+                  , skipStartupVerify = optSkipStartupVerify options
                   }
     settings
     certs
@@ -78,8 +87,9 @@ onStop stop = void $ installHandler $ Catch $ const stop
 onStop stop = forM_ [ sigINT, sigTERM ] $ \signal -> installHandler signal (Catch stop) Nothing
 #endif
 
-giveUp :: Show failure => failure -> String -> IO a
-giveUp failure message = do
-  print failure
-  putStrLn message
+-- | Wait before exiting so a supervisor restart does not hammer the RPC server; a stop signal cuts the wait short.
+giveUp :: TChan ServerAction -> Int -> Text -> IO a
+giveUp actions seconds message = do
+  putTextLn message
+  void $ timeout (seconds * 1000000) $ atomically $ readTChan actions
   exitFailure

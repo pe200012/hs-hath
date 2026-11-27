@@ -24,7 +24,9 @@ import           Hath.Config         ( CacheBackend(..)
                                      )
 import           Hath.Server         ( needsRenewal )
 import           Hath.Settings       ( HathSettings(..)
+                                     , ImageProxy(..)
                                      , defaultHathSettings
+                                     , imageProxy
                                      , maxConnections
                                      , parseSettings
                                      , settingNumber
@@ -53,6 +55,8 @@ import           ProtocolSpec        ( protocolSpecs )
 
 import           R2Spec              ( r2Specs )
 
+import           RangeSpec           ( rangeSpecs )
+
 import           RPCSpec             ( rpcSpecs )
 
 import           Relude              hiding ( runReader )
@@ -69,6 +73,7 @@ main = hspec $ do
   floodControlSpecs
   connectionLimitSpecs
   locateSpecs
+  rangeSpecs
   gallerySpecs
   settingsSpecs
   rpcSpecs
@@ -91,6 +96,28 @@ settingsSpecs = do
     clientPort refreshed `shouldBe` 443
     diskLimitBytes refreshed `shouldBe` 2000
     rpcServerIPs refreshed `shouldBe` [ "192.0.2.1", "192.0.2.2" ]
+
+  describe "static ranges" $ it "are counted from static_ranges, or as static_range_count says" $ do
+    staticRangeCount (parseSettings defaultHathSettings [ "static_ranges=0a1b;2c3d;;bad" ])
+      `shouldBe` 2
+    staticRangeCount (parseSettings defaultHathSettings [ "static_range_count=25" ]) `shouldBe` 25
+
+  describe "verify_cache" $ it "asks for a rescan too" $ do
+    let verify = parseSettings defaultHathSettings [ "verify_cache=true" ]
+    ( verifyCache verify, rescanCache verify ) `shouldBe` ( True, True )
+
+  describe "imageProxy" $ do
+    let proxy = imageProxy . parseSettings defaultHathSettings
+
+    it "is none without a host" $ proxy [ "image_proxy_type=http", "image_proxy_port=3128" ]
+      `shouldBe` Nothing
+
+    it "is SOCKS on 1080 unless the settings say otherwise" $ do
+      proxy [ "image_proxy_host=Proxy.example" ] `shouldBe` Just (SOCKSProxy "proxy.example" 1080)
+      proxy [ "image_proxy_host=proxy.example", "image_proxy_type=HTTP" ]
+        `shouldBe` Just (HTTPProxy "proxy.example" 8080)
+      proxy [ "image_proxy_host=proxy.example", "image_proxy_port=9050" ]
+        `shouldBe` Just (SOCKSProxy "proxy.example" 9050)
 
   describe "max_allowed_filesize"
     $ it "is taken from the settings"

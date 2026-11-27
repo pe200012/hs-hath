@@ -7,12 +7,13 @@ import           Colog                    ( Message )
 import           Colog.Polysemy           ( Log )
 
 import           Control.Concurrent       ( forkIOWithUnmask )
-import           Control.Exception        ( finally, mask_, onException )
+import           Control.Exception        ( finally, mask, mask_, onException )
 
 import qualified Data.ByteString.Char8    as BS
 import           Data.ByteString.Internal ( fromForeignPtr, fromForeignPtr0, mallocByteString )
 import           Data.ByteString.Unsafe   ( unsafeUseAsCStringLen )
 import qualified Data.List                as List
+import qualified Data.Map.Strict          as Map
 import           Data.String.Interpolate  ( i )
 
 import           Foreign.ForeignPtr       ( ForeignPtr, withForeignPtr )
@@ -21,12 +22,13 @@ import           Foreign.Ptr              ( castPtr, plusPtr )
 
 import           Hath.Cache               ( Cache, CacheHit, lookupFile, storeFile )
 import           Hath.Config              ( ClientConfig )
-import           Hath.Download            ( receive )
+import           Hath.Download            ( receive, via )
 import           Hath.Error               ( HathError )
-import           Hath.FileURI             ( FileURI(..) )
+import           Hath.FileURI             ( FileURI(..), renderFileURIBytes )
 import           Hath.Log                 ( logInfo, logWarning )
 import           Hath.Protocol            ( hathRequestToken, outgoingHeaders, sha1Hex )
-import           Hath.RPC                 ( RPC, connectMicros, fileSources, httpManager )
+import           Hath.RPC                 ( RPC, connectMicros, fileSources )
+import           Hath.Settings            ( HathSettings(maxAllowedFileSize), imageProxy )
 import           Hath.Stats               ( StatsEnv, addDownload, incFetched )
 
 import qualified Network.HTTP.Client      as HC
@@ -57,10 +59,13 @@ data Located
     -- | A cache miss, coming in from upstream on a thread of its own, which
     -- caches the file once it is complete. Call it with a chunk writer to
     -- relay the file as it arrives; it throws if the download breaks off.
-  | Streamed !((ByteString -> IO ()) -> IO ())
+  | Streamed !Relay
+
+type Relay = (ByteString -> IO ()) -> IO ()
 
 -- | Cache lookup with upstream fetch fallback (serves any file routed here;
--- static ranges only affect cache pruning). Returns 503 if 'bufferBudget' is full.
+-- static ranges only affect cache pruning). A file already coming in for
+-- another request is relayed from that download. Returns 503 if 'bufferBudget' is full.
 locateResource
   :: Members
     '[ Cache
@@ -73,62 +78,94 @@ locateResource
      , Final IO
      ]
     r
-  => Int
+  => HathSettings
   -> ByteString
   -> FileURI
   -> ( ByteString, ByteString )
   -> Sem r (Either Status Located)
-locateResource maxAllowedFileSize fileId uri ( fileIndex, xres ) = lookupFile uri >>= \case
+locateResource settings fileId uri ( fileIndex, xres ) = lookupFile uri >>= \case
   Just hit -> pure $ Right $ Stored hit
   Nothing  -> do
-    logInfo [i|Fetching resource: #{uri}|]
-    openUpstream maxAllowedFileSize fileId uri fileIndex xres >>= \case
-      Left status    -> do
-        logWarning [i|Could not fetch #{uri}: #{statusCode status}|]
-        pure (Left status)
-      Right response -> do
-        -- runs on the download's thread, after the handler has returned
-        finish <- deferToIO $ \case
-          Left why      -> logWarning [i|Fetching #{uri} failed: #{why}|]
-          Right content -> do
-            addDownload (BS.length content)
-            -- a failed cache write only costs us the next hit
-            catch @HathError (storeFile uri content)
-              $ \e -> logWarning [i|Cache write failed for #{uri}: #{e}|]
-        embed (download uri response finish) >>= \case
-          Just relay -> Right (Streamed relay) <$ incFetched
-          Nothing    -> do
-            logWarning
-              [i|Not fetching #{uri}: the downloads under way hold #{bufferBudget `div` 1048576} MiB already|]
-            pure (Left status503)
+    cfg <- ask @ClientConfig
+    sources <- lowerToIO $ fileSources fileIndex xres fileId `catch` \(e :: HathError)
+      -> [] <$ logWarning [i|srfetch failed for #{uri}: #{e}|]
+    begin <- lowerToIO $ logInfo [i|Fetching resource: #{uri}|]
+    fetched <- lowerToIO incFetched
+    warn <- deferToIO logWarning
+    -- runs on the download's thread, after the handler has returned
+    finish <- deferToIO $ \case
+      Left why      -> logWarning [i|Fetching #{uri} failed: #{why}|]
+      Right content -> do
+        addDownload (BS.length content)
+        -- a failed cache write only costs us the next hit
+        catch @HathError (storeFile uri content)
+          $ \e -> logWarning [i|Cache write failed for #{uri}: #{e}|]
+    embed $ fmap Streamed <$> shared (renderFileURIBytes uri) (\landed -> do
+      void begin
+      urls <- filter (not . BS.null) . fromMaybe [] <$> sources
+      openUpstream cfg settings fileId uri urls >>= \case
+        Left status    -> Left status <$ warn [i|Could not fetch #{uri}: #{statusCode status}|]
+        Right response -> download uri response finish landed >>= \case
+          Just relay -> Right relay <$ fetched
+          Nothing    -> Left status503
+            <$ warn
+              [i|Not fetching #{uri}: the downloads under way hold #{bufferBudget `div` 1048576} MiB already|])
 
--- | Open the first valid upstream source (ProxyFileDownloader.java:71-111).
--- Caller must close the response. Returns 404 if no sources, 502 if one answered, 500 otherwise.
-openUpstream :: Members '[ RPC, Reader ClientConfig, Log Message, Error HathError, Embed IO ] r
-             => Int
+-- | Misses under way, by file id, each with what its first request found.
+inFlight :: TVar (Map ByteString (TMVar (Either Status Relay)))
+inFlight = unsafePerformIO (newTVarIO mempty)
+
+{-# NOINLINE inFlight #-}
+
+-- | Fetch a file with @lead@, unless another request is fetching it already: then
+-- take what that one gets. @lead@ is given what its download must call when it is
+-- over, which lets the next miss of the file fetch it again.
+shared :: ByteString -> (IO () -> IO (Either Status Relay)) -> IO (Either Status Relay)
+shared key lead = mask $ \restore -> join $ atomically $ do
+  flights <- readTVar inFlight
+  case Map.lookup key flights of
+    Just flight -> pure $ restore $ atomically $ readTMVar flight
+    Nothing     -> do
+      flight <- newEmptyTMVar
+      writeTVar inFlight (Map.insert key flight flights)
+      let forget = modifyTVar' inFlight (Map.update (\f -> f <$ guard (f /= flight)) key)
+          settle result = atomically $ do
+            void $ tryPutTMVar flight result
+            when (isLeft result) forget
+      pure $ do
+        result <- restore (lead (atomically forget)) `onException` settle (Left status500)
+        result <$ settle result
+
+-- | Open the first valid upstream source (ProxyFileDownloader.java:71-111), through
+-- the image proxy if one is set. Caller must close the response. Returns 404 if
+-- no sources, 502 if one answered, 500 otherwise.
+openUpstream :: ClientConfig
+             -> HathSettings
              -> ByteString
              -> FileURI
-             -> ByteString
-             -> ByteString
-             -> Sem r (Either Status (HC.Response HC.BodyReader))
-openUpstream maxAllowedFileSize fileId uri fileIndex xres = do
-  urls <- filter (not . BS.null) <$> fileSources fileIndex xres fileId `catch` \(e :: HathError)
-    -> [] <$ logWarning [i|srfetch failed for #{uri}: #{e}|]
-  cfg <- ask @ClientConfig
-  let request url = do
-        req <- HC.parseRequest (BS.unpack url)
-        pure
-          req { HC.requestHeaders
-                  = outgoingHeaders [ ( "Hath-Request", hathRequestToken cfg fileId ) ]
-                -- 5 s to connect, then 30 s for the headers (ProxyFileDownloader.java:86-87)
-              , HC.responseTimeout = HC.responseTimeoutMicro (connectMicros + seconds 30)
-              }
-      open url = case request url of
-        Nothing  -> pure Unreachable
-        Just req -> try @IO @HC.HttpException (HC.responseOpen req httpManager) >>= \case
+             -> [ ByteString ]
+             -> IO (Either Status (HC.Response HC.BodyReader))
+openUpstream cfg settings fileId uri urls
+  | null urls = pure (Left status404)
+  | otherwise = firstOpened status500 urls
+  where
+    request url = do
+      req <- HC.parseRequest (BS.unpack url)
+      pure
+        req { HC.requestHeaders
+                = outgoingHeaders [ ( "Hath-Request", hathRequestToken cfg fileId ) ]
+              -- 5 s to connect, then 30 s for the headers (ProxyFileDownloader.java:86-87)
+            , HC.responseTimeout = HC.responseTimeoutMicro (connectMicros + seconds 30)
+            }
+
+    open url = case request url of
+      Nothing  -> pure Unreachable
+      Just req -> do
+        ( manager, sent ) <- via (imageProxy settings) req
+        try @IO @HC.HttpException (HC.responseOpen sent manager) >>= \case
           Right response
             | usableReply
-                maxAllowedFileSize
+                (maxAllowedFileSize settings)
                 uri
                 (statusCode (HC.responseStatus response))
                 (HC.responseHeaders response) -> pure (Opened response)
@@ -136,15 +173,13 @@ openUpstream maxAllowedFileSize fileId uri fileIndex xres = do
           Left (HC.HttpExceptionRequest _ HC.ConnectionTimeout) -> pure Unreachable
           Left (HC.HttpExceptionRequest _ (HC.ConnectionFailure _)) -> pure Unreachable
           Left _ -> pure Answered
-      firstOpened failure = \case
-        []         -> pure (Left failure)
-        url : rest -> open url >>= \case
-          Opened response -> pure (Right response)
-          Answered        -> firstOpened status502 rest
-          Unreachable     -> firstOpened failure rest
-  if null urls
-    then pure (Left status404)
-    else embed (firstOpened status500 urls)
+
+    firstOpened failure = \case
+      []         -> pure (Left failure)
+      url : rest -> open url >>= \case
+        Opened response -> pure (Right response)
+        Answered        -> firstOpened status502 rest
+        Unreachable     -> firstOpened failure rest
 
 data Attempt
   = Opened !(HC.Response HC.BodyReader)
@@ -162,12 +197,14 @@ usableReply maxAllowedFileSize uri status headers
     announced = readMaybe . BS.unpack =<< List.lookup hContentLength headers
 
 -- | Fetch into a shared buffer on a background thread (survives reader disconnect,
--- matching ProxyFileDownloader). Returns 'Nothing' if 'bufferBudget' is exceeded.
+-- matching ProxyFileDownloader), calling @landed@ when it is over. Returns
+-- 'Nothing' if 'bufferBudget' is exceeded.
 download :: FileURI
          -> HC.Response HC.BodyReader
          -> (Either Text ByteString -> IO ())
-         -> IO (Maybe ((ByteString -> IO ()) -> IO ()))
-download uri response finish = mask_ $ reserve size >>= \case
+         -> IO ()
+         -> IO (Maybe Relay)
+download uri response finish landed = mask_ $ reserve size >>= \case
   False -> Nothing <$ HC.responseClose response
   -- what is reserved must be released whatever happens, or the budget shrinks for good
   True  -> flip onException (release size >> HC.responseClose response) $ do
@@ -176,7 +213,7 @@ download uri response finish = mask_ $ reserve size >>= \case
     let keep offset chunk = do
           copyInto buffer offset chunk
           atomically $ writeTVar progress (Receiving (offset + BS.length chunk))
-    void $ forkIOWithUnmask $ \unmask -> flip finally (release size) $ unmask $ do
+    void $ forkIOWithUnmask $ \unmask -> flip finally (release size >> landed) $ unmask $ do
       -- 30 s for every read and 300 s for the whole (ProxyFileDownloader.java:186-200)
       received <- fromMaybe (Left "it took over 300 s")
         <$> timeout (seconds 300) (receive (seconds 30) size (HC.responseBody response) keep)
@@ -244,3 +281,6 @@ seconds = (* 1000000)
 
 deferToIO :: Member (Final IO) r => (x -> Sem r ()) -> Sem r (x -> IO ())
 deferToIO k = withWeavingToFinal $ \s lower _ -> pure ((\x -> void (lower (k x <$ s))) <$ s)
+
+lowerToIO :: Member (Final IO) r => Sem r a -> Sem r (IO (Maybe a))
+lowerToIO action = withWeavingToFinal $ \s lower ins -> pure ((ins <$> lower (action <$ s)) <$ s)

@@ -33,22 +33,29 @@ import           Hath.Server.API          ( ProxyTest(..)
                                           )
 import           Hath.Server.App          ( App, ServerAction(..), ServerEnv(..), runApp )
 import           Hath.Server.FloodControl ( isLocalIP, isRPCServer, sockAddrIP )
+import           Hath.Server.Range        ( fileETag, notModified, requestedPart )
 import           Hath.ServerTime          ( serverNow )
-import           Hath.Settings            ( HathSettings(maxAllowedFileSize, rpcServerIPs) )
+import           Hath.Settings            ( HathSettings(maxAllowedFileSize, rpcServerIPs), imageProxy )
 import           Hath.Stats               ( addDownload, addUpload, incServed, readMetrics )
 
 import qualified Network.HTTP.Client      as HC
 import           Network.HTTP.Types       ( Header
                                           , Status
+                                          , hAcceptRanges
                                           , hAuthorization
                                           , hCacheControl
                                           , hContentLength
+                                          , hContentRange
+                                          , hContentType
+                                          , hETag
                                           , hLocation
                                           , methodGet
                                           , methodHead
                                           , status200
+                                          , status206
                                           , status301
                                           , status302
+                                          , status304
                                           , status400
                                           , status403
                                           , status404
@@ -81,7 +88,7 @@ handle :: ServerEnv -> Wai.Request -> App Wai.Response
 handle env req = case route (Wai.rawPathInfo req) of
   Favicon -> pure $ redirect status301 "https://e-hentai.org/favicon.ico" []
   Robots -> pure $ bytes status200 "text/plain; charset=ISO-8859-1" "User-agent: *\nDisallow: /"
-  File fileId options -> resource env (Wai.requestMethod req == methodHead) fileId options
+  File fileId options -> resource env req fileId options
   ServerCmd command additional time commandKey
     -> serverCommand env (Wai.remoteHost req) command additional time commandKey
   Test size time testKey -> speedTest size time testKey
@@ -105,29 +112,49 @@ handle env req = case route (Wai.rawPathInfo req) of
 -- | @\/h\/\<file id>\/\<options>@: a file for a reader (HTTPResponse.java:161-228).
 -- The options carry the keystamp the H\@H server issued for this file, which
 -- entitles the reader to it, and the @fileindex@ and @xres@ to fetch it by.
-resource :: ServerEnv -> Bool -> ByteString -> ByteString -> App Wai.Response
-resource env headOnly fileId optionsText = do
+resource :: ServerEnv -> Wai.Request -> ByteString -> ByteString -> App Wai.Response
+resource env req fileId optionsText = do
   now <- embed serverNow
   cfg <- ask @ClientConfig
   unless (keystampValid cfg now fileId (fromMaybe "" (Map.lookup "keystamp" options)))
     $ throw status403
   ( uri, fetchBy )
     <- maybe (throw status404) pure ((,) <$> parseFileURI fileId <*> fetchParams options)
-  let headers         = responseHeaders (mimeType uri) (fileSize uri)
-      served response = response <$ unless headOnly (incServed >> addUpload (fileSize uri))
+  let size  = fileSize uri
+      etag  = fileETag uri
+      -- the browser may keep the file for good: no other file has its id
+      file  = (<> [ ( hETag, etag ), ( hCacheControl, "public, max-age=31536000, immutable" ) ])
+        . filter ((/= hCacheControl) . fst)
+      part  = requestedPart etag size (Wai.requestHeaders req)
+      ( offset, len ) = fromMaybe ( 0, size ) part
+      status
+        | isJust part = status206
+        | otherwise = status200
+      headers = file (responseHeaders (mimeType uri) size)
+      served sent response
+        = response <$ unless (Wai.requestMethod req == methodHead) (incServed >> addUpload sent)
   settings <- embed @IO (readTVarIO (envSettings env))
-  locateResource (maxAllowedFileSize settings) fileId uri fetchBy >>= either throw pure >>= \case
-    Stored (Redirect url)
-      -> pure $ redirect status302 url [ ( "Cache-Control", "public, max-age=600" ) ]
-    -- Warp sets the length of a file it sends, and answers Range and If-Modified-Since
-    Stored (LocalFile path) -> served
-      $ Wai.responseFile status200 (filter ((/= hContentLength) . fst) headers) path Nothing
-    Stored (InMemory content) -> served $ Wai.responseLBS status200 headers (fromStrict content)
-    -- a cache miss: relay upstream bytes as they arrive, like the official proxy
-    -- mode. Warp does not run the body of a HEAD response; the file is fetched
-    -- all the same, as by the official client.
-    Streamed relay -> served $ Wai.responseStream status200 headers $ \write flush -> relay
-      (\chunk -> write (byteString chunk) >> flush)
+  if notModified etag (Wai.requestHeaders req)
+    then pure $ Wai.responseLBS status304 (file (filter ((`notElem` [ hContentType, hContentLength ]) . fst) (responseHeaders "" 0))) ""
+    else locateResource settings fileId uri fetchBy >>= either throw pure >>= \case
+      Stored (Redirect url)
+        -> pure $ redirect status302 url [ ( "Cache-Control", "public, max-age=600" ) ]
+      -- Warp sets the length, and the Content-Range of a part
+      Stored (LocalFile path) -> served len
+        $ Wai.responseFile status (filter ((/= hContentLength) . fst) headers) path
+        $ Just
+        $ Wai.FilePart (toInteger offset) (toInteger len) (toInteger size)
+      Stored (InMemory content) -> served len
+        $ Wai.responseLBS status (ranged headers) (fromStrict (BS.take len (BS.drop offset content)))
+        where
+          ranged
+            = ([ ( hContentRange, [i|bytes #{offset}-#{offset + len - 1}/#{size}|] ) | isJust part ] <>)
+            . (( hAcceptRanges, "bytes" ) :)
+            . map (\h@( name, _ ) -> if name == hContentLength then ( name, show len ) else h)
+      -- a cache miss: stream the whole file as it arrives, like the official proxy
+      -- mode. Warp skips the body on HEAD, but the file is still fetched.
+      Streamed relay -> served size $ Wai.responseStream status200 headers $ \write flush -> relay
+        (\chunk -> write (byteString chunk) >> flush)
   where
     options = parseURLParams optionsText
 
@@ -233,7 +260,7 @@ runProxyTest env test = case HC.parseRequest (proxyTestURL test) of
     results <- embed
       $ replicateConcurrently
         (proxyTestCount test)
-        (timedDownload (maxAllowedFileSize settings) (proxyTestSize test) request)
+        (timedDownload settings (proxyTestSize test) request)
     let succeeded = catMaybes results
     addUpload (proxyTestCount test * fromIntegral (proxyTestSize test))
     pure [i|OK:#{length succeeded}-#{sum succeeded}|]
@@ -248,10 +275,12 @@ testTimeoutMicros = 60 * 1000000
 -- FileDownloader times it (FileDownloader.java:130-315): the first byte is the
 -- first any of its attempts received. It counts if a body of the announced
 -- length arrived, at least the test size (HTTPResponse.java:112).
-timedDownload :: Int -> Int64 -> HC.Request -> IO (Maybe Int64)
-timedDownload maxSize testSize request = do
+timedDownload :: HathSettings -> Int64 -> HC.Request -> IO (Maybe Int64)
+timedDownload settings testSize request = do
   firstByte <- newIORef Nothing
-  fetched <- timeout testTimeoutMicros $ fetchFile maxSize request $ \_ _
+  fetched <- timeout testTimeoutMicros
+    $ fetchFile (maxAllowedFileSize settings) (imageProxy settings) request
+    $ \_ _
     -> whenNothingM_ (readIORef firstByte) (writeIORef firstByte . Just =<< getMonotonicTime)
   end <- getMonotonicTime
   start <- readIORef firstByte

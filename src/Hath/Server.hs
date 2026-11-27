@@ -22,13 +22,17 @@ import qualified Data.X509                            as X509
 import           Database.SQLite.Simple               ( withConnection )
 
 import           Hath.Cache                           ( CacheRunner(..), deleteFile )
-import           Hath.Cache.Filesystem                ( newFsCache
+import           Hath.Cache.Filesystem                ( cachedBytes
+                                                      , cachedFiles
+                                                      , openFsCache
                                                       , runCacheFilesystem
                                                       , runEvictor
+                                                      , saveState
                                                       )
 import           Hath.Cache.R2                        ( mkR2Connection, runCacheR2 )
-import           Hath.Cache.SQLite                    ( initializeDB, runCacheSQLite )
+import           Hath.Cache.SQLite                    ( initializeDB, isEmpty, runCacheSQLite )
 import           Hath.Config                          ( CacheBackend(..), ClientConfig(..) )
+import           Hath.DiskSpace                       ( availableBytes )
 import           Hath.Error                           ( HathError )
 import           Hath.Gallery.Downloader              ( runGalleryDownloader )
 import           Hath.Log                             ( logWarning )
@@ -41,6 +45,8 @@ import           Hath.RPC                             ( StartFailure(..)
                                                       , overload
                                                       , runRPCIO
                                                       , startFailure
+                                                      , Stop(..)
+                                                      , forgetRPCServerFailure
                                                       , stillAlive
                                                       , toldToStop
                                                       )
@@ -84,7 +90,10 @@ import           Polysemy.Error                       ( catch )
 
 import           Relude
 
+import           System.Exit                          ( ExitCode(..) )
+
 import           UnliftIO                             ( TChan
+                                                      , finally
                                                       , mapConcurrently_
                                                       , race
                                                       , readTChan
@@ -114,16 +123,18 @@ data ServerOptions
                     -- ^ no flood control, for when every reader appears to come from one address
                   , trustProxyHeaders :: !Bool
                     -- ^ take the reader's address from @X-Forwarded-For@
+                  , skipStartupVerify :: !Bool
+                    -- ^ ignore @verify_cache@
                   }
 
--- | Serve until told to shut down, then return; exit if the RPC server will not
--- have us. The settings and certificate are the ones it gave us at login.
+-- | Serve until told to shut down, then return how to exit; exit if the RPC
+-- server will not have us. The settings and certificate are the ones it gave us at login.
 startServer :: ClientConfig
             -> ServerOptions
             -> HathSettings
             -> ( CertificateChain, PrivKey )
             -> TChan ServerAction
-            -> IO ()
+            -> IO ExitCode
 startServer config options settings certs actions = do
   settingsVar <- newTVarIO settings
   downloadRequest <- newEmptyMVar
@@ -136,7 +147,9 @@ startServer config options settings certs actions = do
   runGalleryDownloader config stats settingsVar downloadRequest
     `alongside` withCacheBackend
       config
-      (diskLimitBytes <$> readTVarIO settingsVar)
+      settings
+      (skipStartupVerify options)
+      settingsVar
       (\cache -> serverLoop
          ServerEnv { envConfig = config
                    , envSettings = settingsVar
@@ -153,12 +166,16 @@ startServer config options settings certs actions = do
 alongside :: IO a -> IO b -> IO b
 alongside background action = withAsync background (const action)
 
--- | Open the cache the config asks for. The Filesystem backend also gets its
--- evictor, which follows the disk limit the server assigns.
-withCacheBackend :: ClientConfig -> IO Int64 -> (CacheRunner -> IO a) -> IO a
-withCacheBackend config diskLimit use = case cacheBackend config of
+-- | Open the cache the config asks for, and refuse to go on with one the
+-- network would lose trust in (official CacheHandler.java:140-157). The
+-- Filesystem backend also gets its evictor, which follows the disk limit the
+-- server assigns, and its state saved at the end.
+withCacheBackend
+  :: ClientConfig -> HathSettings -> Bool -> TVar HathSettings -> (CacheRunner -> IO a) -> IO a
+withCacheBackend config settings skipVerify settingsVar use = case cacheBackend config of
   CacheBackendSQLite     -> withConnection (toString $ cachePath config) $ \conn -> do
     initializeDB conn
+    refuseEmpty =<< isEmpty conn
     use CacheRunner { runCacheWith = runCacheSQLite conn }
   CacheBackendR2         -> case r2Config config of
     Nothing -> die "cacheBackend=r2 but r2Config is missing"
@@ -166,8 +183,27 @@ withCacheBackend config diskLimit use = case cacheBackend config of
       Left err   -> die $ "Failed to initialize R2: " <> toString err
       Right conn -> use CacheRunner { runCacheWith = runCacheR2 conn }
   CacheBackendFilesystem -> do
-    fs <- newFsCache (toString $ cachePath config)
-    runEvictor fs diskLimit `alongside` use CacheRunner { runCacheWith = runCacheFilesystem fs }
+    let root = toString (cachePath config)
+        -- what the disk must keep free (CacheHandler.hasFreeDiskSpace)
+        reserve = max (100 * mib) . diskRemainingBytes <$> readTVarIO settingsVar
+    fs <- openFsCache root reserve (rescanCache settings) (verifyCache settings && not skipVerify)
+    flip finally (saveState fs) $ do
+      refuseEmpty . (== 0) =<< cachedFiles fs
+      used <- cachedBytes fs
+      available <- availableBytes root
+      whenJust available $ \free -> when (free < diskLimitBytes settings - used) $ die
+        [i|The storage device does not have enough space available for the set maximum cache size: #{diskLimitBytes settings `div` gib} GiB is set, and #{(free + used) `div` gib} GiB is available for the cache. Free up space for H@H, or reduce the cache size on #{settingsPage}|]
+      runEvictor fs (diskLimitBytes <$> readTVarIO settingsVar)
+        `alongside` use CacheRunner { runCacheWith = runCacheFilesystem fs }
+  where
+    refuseEmpty noFiles = when (noFiles && staticRangeCount settings > 20) $ die
+      [i|This client has static ranges assigned to it, but the cache is empty. Check file permissions and file system integrity. If the cache has been deleted or is otherwise lost, reset your static ranges on #{settingsPage}|]
+
+    settingsPage = [i|https://e-hentai.org/hentaiathome.php?cid=#{clientId config}|] :: String
+
+    mib = 1048576 :: Int64
+
+    gib = 1024 * mib
 
 -- | Bind the port, announce ourselves with client_start, then serve and
 -- handle commands until one ends the client (official HentaiAtHomeClient.run):
@@ -175,7 +211,7 @@ withCacheBackend config diskLimit use = case cacheBackend config of
 -- * 'Cert' fetches a new certificate and swaps it in for the next handshakes;
 --   the listener and open transfers carry on.
 -- * 'GracefulShutdown' ends the client as 'shutDown' says.
-serverLoop :: ServerEnv -> ( CertificateChain, PrivKey ) -> IO ()
+serverLoop :: ServerEnv -> ( CertificateChain, PrivKey ) -> IO ExitCode
 serverLoop env certs = do
   let config = envConfig env
   credentials <- newIORef certs
@@ -203,9 +239,9 @@ serverLoop env certs = do
             | otherwise = commands env credentials
       race (waitCatch web) untilShutdown >>= \case
         Left outcome -> die [i|The web server stopped: #{outcome}|]
-        Right ()
-          | started -> shutDown config (join $ readMVar closeListener) (void $ waitCatch web)
-          | otherwise -> pass
+        Right exit
+          | started -> exit <$ shutDown config (join $ readMVar closeListener) (void $ waitCatch web)
+          | otherwise -> pure exit
   where
     tlsSettings credentials
       -- asked on every handshake (SNI or not), so a swapped certificate applies at once
@@ -243,9 +279,10 @@ announce config port = runRPCIO config clientStart >>= \case
     Refused why     -> die (toString why)
     Unannounced why -> False <$ putStrLn (toString why)
 
-commands :: ServerEnv -> IORef ( CertificateChain, PrivKey ) -> IO ()
+commands :: ServerEnv -> IORef ( CertificateChain, PrivKey ) -> IO ExitCode
 commands env credentials = atomically (readTChan (envActions env)) >>= \case
-  GracefulShutdown -> pass
+  GracefulShutdown -> pure ExitSuccess
+  SessionLost -> pure (ExitFailure 1)
   Cert -> do
     renewed <- refreshCerts (envConfig env)
     now <- serverNow
@@ -253,11 +290,13 @@ commands env credentials = atomically (readTChan (envActions env)) >>= \case
       Just new@( chain, _ )
         | not (needsRenewal now chain) -> writeIORef credentials new >> commands env credentials
         -- the official client refuses such a certificate too
-        | otherwise -> putStrLn "The new certificate expires within a day as well; shutting down"
-      Nothing -> putStrLn "Could not get a new certificate; shutting down"
+        | otherwise -> ExitSuccess
+          <$ putStrLn "The new certificate expires within a day as well; shutting down"
+      Nothing -> ExitSuccess <$ putStrLn "Could not get a new certificate; shutting down"
 
 -- | Post-start periodic tasks: initial settings + 3d blacklist, then
--- still_alive (110s), 12h blacklist (6h), and cert expiry check (5m).
+-- still_alive (110s), 12h blacklist (6h), cert expiry check (5m), and letting
+-- a failed RPC server be picked again (4h).
 housekeeping :: ServerEnv -> IORef ( CertificateChain, PrivKey ) -> IO ()
 housekeeping env credentials = do
   logFailure refreshSettings
@@ -267,6 +306,7 @@ housekeeping env credentials = do
     [ ( seconds 110, heartbeat )
     , ( hours 6, applyBlacklist config (envCache env) 43200 )
     , ( minutes 5, checkCertificate )
+    , ( hours 4, forgetRPCServerFailure )
     ]
   where
     config = envConfig env
@@ -277,12 +317,15 @@ housekeeping env credentials = do
 
     heartbeat = runRPCIO config stillAlive >>= \case
       Right ()     -> pass
-      Left failure
-        | toldToStop failure -> do
+      Left failure -> case toldToStop failure of
+        Just BadNetwork -> do
           putStrLn
             "The client is shutting down since the network is misconfigured; correct firewall/forwarding settings then restart the client."
           send GracefulShutdown
-        | otherwise -> putStrLn [i|Failed stillAlive test: #{failure}; will retry later|]
+        Just NotLoggedIn -> do
+          putStrLn "The server no longer knows this client's session; shutting down to log in again."
+          send SessionLost
+        Nothing -> putStrLn [i|Failed stillAlive test: #{failure}; will retry later|]
 
     -- the official client gives up a day before the certificate expires; we fetch another first
     checkCertificate = do

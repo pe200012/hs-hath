@@ -14,9 +14,9 @@ import           Data.X509.File            ( readKeyFile, readSignedObject )
 import           Database.SQLite.Simple    ( Connection, SQLError, close, open )
 
 import           Hath.Cache                ( Cache(..), CacheRunner(..) )
-import           Hath.Cache.Filesystem     ( newFsCache, runCacheFilesystem )
+import           Hath.Cache.Filesystem     ( openFsCache, runCacheFilesystem )
 import           Hath.Cache.SQLite         ( initializeDB, runCacheSQLite )
-import           Hath.Config               ( ClientConfig(..), defaultClientConfig )
+import           Hath.Config               ( CacheBackend(..), ClientConfig(..), defaultClientConfig )
 import           Hath.Error                ( HathError(StorageError) )
 import           Hath.Locate               ( heldBytes )
 import           Hath.Protocol             ( sha1HexText )
@@ -68,6 +68,7 @@ import           Polysemy.Error            ( throw )
 import           Relude
 
 import           System.Directory          ( createDirectoryIfMissing )
+import           System.Exit               ( ExitCode(..) )
 import           System.FilePath           ( (</>) )
 import           System.IO.Temp            ( withSystemTempDirectory )
 import           System.Process            ( readProcess )
@@ -75,7 +76,7 @@ import           System.Timeout            ( timeout )
 
 import           Test.Hspec
 
-import           UnliftIO                  ( TChan, newTChanIO, writeTChan )
+import           UnliftIO                  ( TChan, newTChanIO, replicateConcurrently, writeTChan )
 
 testConfig :: ClientConfig
 testConfig
@@ -143,7 +144,7 @@ withFilesystemHit content action = withSystemTempDirectory "hath-fs" $ \root -> 
       directory = root </> toString (T.take 4 fileId)
   createDirectoryIfMissing True directory
   writeFileBS (directory </> toString fileId) content
-  fs <- newFsCache root
+  fs <- openFsCache root (pure 0) False False
   withAppUsing
     id
     CacheRunner { runCacheWith = runCacheFilesystem fs }
@@ -247,7 +248,7 @@ integrationSpecs = do
           Just
           [ "Genetic Lifeform and Distributed Open Server 1.6.6"
           , "close"
-          , "public, max-age=31536000"
+          , "public, max-age=31536000, immutable"
           , "1"
           ]
       map (`header` response) [ "User-Agent", "X-Content-Type-Options" ]
@@ -262,6 +263,56 @@ integrationSpecs = do
         body response `shouldBe` "ON_DISK_CONTENT"
         header "Content-Length" response `shouldBe` Just "15"
         header "Content-Type" response `shouldBe` Just "image/jpeg"
+
+    it "sends the part of a Filesystem hit a request asks for"
+      $ withFilesystemHit "ON_DISK_CONTENT"
+      $ \port fileId -> do
+        time <- now
+        response <- fetchWith [ ( "Range", "bytes=3-6" ) ] port (filePath fileId time fetchable)
+        statusCode (responseStatus response) `shouldBe` 206
+        body response `shouldBe` "DISK"
+        header "Content-Range" response `shouldBe` Just "bytes 3-6/15"
+
+    it "answers 304 to a request that names the file's ETag"
+      $ withFilesystemHit "ON_DISK_CONTENT"
+      $ \port fileId -> do
+        time <- now
+        first <- fetch port (filePath fileId time fetchable)
+        let etag = fromMaybe "" (header "ETag" first)
+        etag `shouldBe` [i|"#{T.take 40 fileId}"|]
+        again <- fetchWith [ ( "If-None-Match", etag ) ] port (filePath fileId time fetchable)
+        statusCode (responseStatus again) `shouldBe` 304
+        body again `shouldBe` ""
+
+    it "sends the part of a cached file a request asks for, once it is in the database" $ do
+      let content = "IN_THE_DATABASE"
+      withApp content $ \port -> do
+        time <- now
+        let path = filePath (fileIdFor content "jpg") time fetchable
+        void $ fetch port path
+        -- the file is written to the database after it has been sent
+        let partial n = do
+              response <- fetchWith [ ( "Range", "bytes=-8" ) ] port path
+              if statusCode (responseStatus response) == 206 || n == (0 :: Int)
+                then pure response
+                else threadDelay 100000 >> partial (n - 1)
+        response <- partial 20
+        statusCode (responseStatus response) `shouldBe` 206
+        body response `shouldBe` "DATABASE"
+        header "Content-Range" response `shouldBe` Just "bytes 7-14/15"
+
+    it "fetches a file once for the requests that miss it at the same time" $ do
+      seen <- newIORef []
+      let content = "FETCHED_ONCE_FOR_ALL_OF_THEM"
+          mock    = defaultMockRPC { mockFileContent  = content
+                                   , mockPauseHalfway = 500000
+                                   , mockSeen         = atomicModifyIORef'_ seen . (:) . fst
+                                   }
+      withMock mock $ \port -> do
+        time <- now
+        responses <- replicateConcurrently 3 $ fetch port (filePath (fileIdFor content "jpg") time fetchable)
+        map body responses `shouldBe` replicate 3 content
+      filter (== "srfetch") <$> readIORef seen `shouldReturn` [ "srfetch" ]
 
     it "does not serve even a cached file without its fileindex and xres, as the official client"
       $ withFilesystemHit "ON_DISK_CONTENT"
@@ -401,6 +452,22 @@ integrationSpecs = do
         time <- now
         responses <- replicateM 13 $ fetch port (filePath (fileIdFor "x" "jpg") time fetchable)
         responseStatus <$> responses `shouldBe` replicate 13 status200
+
+  describe "Startup" $ it "refuses an empty cache when the client has more than 20 static ranges" $ do
+    withSystemTempDirectory "hath-empty" $ \dir -> do
+      certs <- CertificateChain <$> readSignedObject "vendor/warp-tls-3.4.18/certificate.pem"
+      privateKey <- readKeyFile "vendor/warp-tls-3.4.18/key.pem"
+        >>= maybe (fail "no private key in the test key file") pure . listToMaybe
+      actions <- newTChanIO
+      let config = testConfig { cacheBackend = CacheBackendFilesystem
+                              , cachePath    = toText (dir </> "cache")
+                              }
+          options = ServerOptions { disableRateLimit  = True
+                                  , trustProxyHeaders = False
+                                  , skipStartupVerify = False
+                                  }
+      startServer config options defaultHathSettings { staticRangeCount = 21 } ( certs, privateKey ) actions
+        `shouldThrow` (== ExitFailure 1)
 
   describe "Flood control"
     $ it "blocks an address after ten requests, whatever they ask for, and no other"
@@ -697,8 +764,11 @@ withServer mock action = withSystemTempDirectory "hath-server" $ \dir -> do
     actions <- newTChanIO
     let config   = testConfig { cachePath = toText (dir </> "cache.db") }
         settings = defaultHathSettings { clientPort = port }
-        options  = ServerOptions { disableRateLimit = True, trustProxyHeaders = False }
-    bracket (forkIO $ startServer config options settings ( certs, privateKey ) actions) killThread
+        options  = ServerOptions { disableRateLimit  = True
+                                 , trustProxyHeaders = False
+                                 , skipStartupVerify = False
+                                 }
+    bracket (forkIO $ void $ startServer config options settings ( certs, privateKey ) actions) killThread
       $ \_ -> do
         waitUntilListening port
         result <- action port actions

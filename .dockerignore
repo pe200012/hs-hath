@@ -1,5 +1,6 @@
 *
 !app/
+!cbits/
 !src/
 !test/
 !vendor/

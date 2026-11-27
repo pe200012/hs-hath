@@ -176,11 +176,15 @@ _extensions: &extensions
 
 library:
   source-dirs: src
+  c-sources: cbits/available.c
   dependencies:
     - hs-hath-cryptostore
     - hs-hath-warp-tls
     - hs-hath-minio
     - hourglass >= 0.2 && < 0.3
+    # SOCKS image proxies
+    - crypton-connection >= 0.4 && < 0.5
+    - data-default >= 0.7 && < 0.9
   default-extensions: *extensions
 
 executables:

@@ -15,6 +15,7 @@ import           Data.String.Interpolate ( i )
 
 import           Hath.AtomicFile         ( writeFileAtomic )
 import           Hath.Config             ( ClientConfig(..) )
+import           Hath.DiskSpace          ( availableBytes )
 import           Hath.Download           ( fetchFile )
 import           Hath.Error              ( HathError )
 import           Hath.Gallery            ( GalleryFile(..)
@@ -30,7 +31,7 @@ import           Hath.RPC                ( RPC
                                          , reportDownloadFailures
                                          , runRPCIO
                                          )
-import           Hath.Settings           ( HathSettings(..) )
+import           Hath.Settings           ( HathSettings(..), ImageProxy, imageProxy )
 import           Hath.Stats              ( StatsEnv, addDlBytes, incDlFile, incDlTask )
 
 import qualified Network.HTTP.Client     as HC
@@ -80,7 +81,7 @@ downloadQueue config stats settings = runRPCIO config $ runReader stats $ go Not
           Nothing        -> logWarning
             [i|Unexpected download location for gallery #{galleryID gallery}; the gallery downloader stops|]
           Just directory -> do
-            downloadGallery (maxAllowedFileSize current) directory gallery
+            downloadGallery current directory gallery
             go (Just gallery)
 
 -- | Make the gallery's directory and give its path. If the file system will
@@ -107,13 +108,13 @@ galleryDirectory maxLength gallery = do
 -- | Download a gallery's files, write its @galleryinfo.txt@ if all of them came
 -- (GalleryDownloader.java:132-150), and report the sources that failed.
 downloadGallery :: Members '[ RPC, Reader StatsEnv, Log Message, Error HathError, Embed IO ] r
-                => Int
+                => HathSettings
                 -> FilePath
                 -> GalleryMetadata
                 -> Sem r ()
-downloadGallery maxSize directory gallery = do
+downloadGallery settings directory gallery = do
   logInfo [i|Starting download of gallery: #{galleryTitle gallery}|]
-  ( complete, failures ) <- downloadFiles maxSize directory gallery
+  ( complete, failures ) <- downloadFiles settings directory gallery
   if complete
     then do
       logInfo [i|Finished download of gallery: #{galleryTitle gallery}|]
@@ -132,11 +133,11 @@ downloadGallery maxSize directory gallery = do
 -- True if all of them are there in the end; and the sources that failed, as
 -- @host-fileindex-xres@.
 downloadFiles :: Members '[ RPC, Reader StatsEnv, Log Message, Error HathError, Embed IO ] r
-              => Int
+              => HathSettings
               -> FilePath
               -> GalleryMetadata
               -> Sem r ( Bool, [ Text ] )
-downloadFiles maxSize directory gallery = go 0 0 [] [ ( file, 1 ) | file <- files ]
+downloadFiles settings directory gallery = go 0 0 [] [ ( file, 1 ) | file <- files ]
   where
     files = galleryFileList gallery
 
@@ -145,12 +146,15 @@ downloadFiles maxSize directory gallery = go 0 0 [] [ ( file, 1 ) | file <- file
       | null missing = pure ( True, failures )
       | not (anotherRound (length files) rounds failed) = pure ( False, failures )
       | otherwise = do
-        outcomes <- mapM (uncurry (ensureFile maxSize directory gallery)) missing
+        outcomes <- mapM (uncurry (ensureFile settings directory gallery)) missing
         let stillMissing
-              = [ ( file, attempt + 1 ) | ( ( file, attempt ), Failed _ ) <- zip missing outcomes ]
+              = [ ( file, if outcome == Postponed then attempt else attempt + 1 )
+                | ( ( file, attempt ), outcome ) <- zip missing outcomes
+                , outcome `notElem` [ Present, Downloaded ]
+                ]
         go
           (rounds + 1)
-          (failed + length stillMissing)
+          (failed + length [ () | Failed _ <- outcomes ])
           (failures <> [ source | Failed (Just source) <- outcomes ])
           stillMissing
 
@@ -163,29 +167,46 @@ data Outcome
   = Present
     -- ^ it was there already, intact
   | Downloaded
+  | Postponed
+    -- ^ not tried, for want of disk space
   | Failed !(Maybe Text)
--- ^ with the source that failed, if the server named one
+  -- ^ with the source that failed, if the server named one
+  deriving ( Eq )
 
 -- | Get one file into the directory unless it is there already, intact
 -- (GalleryDownloader.java:392-474): ask the server where to download it from,
 -- this being attempt @attempt@ at it, and check what comes. The official
--- client then waits 1 s after a download, 5 s after a failure.
+-- client then waits 1 s after a download, 5 s after a failure; it waits 5
+-- minutes instead while the disk has less than @diskremaining_bytes@ and 1000
+-- MiB free (GalleryDownloader.java:86-90, 128-130). Retries go through the
+-- image proxy, if one is set.
 ensureFile :: Members '[ RPC, Reader StatsEnv, Log Message, Error HathError, Embed IO ] r
-           => Int
+           => HathSettings
            -> FilePath
            -> GalleryMetadata
            -> GalleryFile
            -> Int
            -> Sem r Outcome
-ensureFile maxSize directory gallery file attempt = embed (intactAt path file) >>= \case
+ensureFile settings directory gallery file attempt = embed (intactAt path file) >>= \case
   True  -> pure Present
   False -> do
-    outcome <- download
+    free <- embed $ availableBytes directory
+    outcome <- if maybe False (< diskRemainingBytes settings + 1000 * 1048576) free
+      then Postponed <$ logWarning
+        "Gallery download suspended; there is less than the minimum allowed space left on the disk"
+      else download
     embed $ threadDelay $ case outcome of
       Downloaded -> 1000000
+      Postponed  -> 300000000
       _          -> 5000000
     pure outcome
   where
+    maxSize = maxAllowedFileSize settings
+
+    proxy
+      | attempt > 1 = imageProxy settings
+      | otherwise = Nothing
+
     name = BS.unpack (galleryFileName file) <.> BS.unpack (galleryFileExt file)
 
     path = directory </> name
@@ -197,7 +218,7 @@ ensureFile maxSize directory gallery file attempt = embed (intactAt path file) >
         Nothing      -> do
           logWarning [i|No source to download #{name} from|]
           pure (Failed Nothing)
-        Just request -> embed (fetchBytes maxSize request) >>= \case
+        Just request -> embed (fetchBytes maxSize proxy request) >>= \case
           Right bytes
             | hasExpectedHash file bytes -> do
               embed $ writeFileAtomic path bytes
@@ -225,11 +246,11 @@ intactAt path file = do
 hasExpectedHash :: GalleryFile -> ByteString -> Bool
 hasExpectedHash file content = maybe True (== sha1Hex content) (galleryFileHash file)
 
-fetchBytes :: Int -> HC.Request -> IO (Either Text ByteString)
-fetchBytes maxSize request = do
+fetchBytes :: Int -> Maybe ImageProxy -> HC.Request -> IO (Either Text ByteString)
+fetchBytes maxSize proxy request = do
   chunks <- newIORef []
   -- a chunk at offset 0 begins another attempt, so what came before is dropped
   let keep 0 chunk = writeIORef chunks [ chunk ]
       keep _ chunk = modifyIORef' chunks (chunk :)
-  fetched <- fetchFile maxSize request keep
+  fetched <- fetchFile maxSize proxy request keep
   forM fetched $ \_ -> BS.concat . reverse <$> readIORef chunks

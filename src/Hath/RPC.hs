@@ -12,11 +12,13 @@ module Hath.RPC
   , connectMicros
   , serverStat
   , clientLogin
+  , loginFailure
   , clientStart
   , StartFailure(..)
   , startFailure
   , clientStop
   , stillAlive
+  , Stop(..)
   , toldToStop
   , overload
   , clientSettings
@@ -27,12 +29,18 @@ module Hath.RPC
   , galleryFileSource
   , reportDownloadFailures
   , failureReport
+  , RPCServers(..)
+  , pickRPCServer
+  , failedRPCServer
+  , forgetRPCServerFailure
   ) where
 
 import           Colog                        ( Message, richMessageAction )
 import           Colog.Polysemy               ( Log, runLogAction )
 
 import           Control.Exception            ( try )
+
+import           Crypto.Number.Generate       ( generateBetween )
 
 import           Crypto.Store.PKCS12          ( readP12FileFromMemory
                                               , recover
@@ -62,8 +70,9 @@ import           Hath.Protocol                ( clientBuild
                                               , rpcQuery
                                               , verifyRPCResponse
                                               )
+import           Hath.Server.FloodControl     ( parseIPv4 )
 import           Hath.ServerTime              ( serverNow, setServerTime )
-import           Hath.Settings                ( HathSettings
+import           Hath.Settings                ( HathSettings(rpcServerIPs, rpcServerPort)
                                               , defaultHathSettings
                                               , parseSettings
                                               , settingNumber
@@ -124,14 +133,68 @@ runRPCIO cfg
   . runLogAction @IO richMessageAction
   . runRPC
 
--- | The RPC server, unless @HATH_RPC_HOST@ (@host@ or @host:port@) names another;
--- the tests and hath-bench point us at theirs that way.
+-- | The RPC server to send a request to, unless @HATH_RPC_HOST@ (@host@ or
+-- @host:port@) names another; the tests and hath-bench point us at theirs that way.
 rpcServer :: IO ( String, Int )
-rpcServer = lookupEnv "HATH_RPC_HOST" <&> \case
-  Nothing       -> ( "rpc.hentaiathome.net", 80 )
-  Just override -> case break (== ':') override of
+rpcServer = lookupEnv "HATH_RPC_HOST" >>= \case
+  Nothing       -> do
+    servers <- readIORef rpcServers
+    pick <- generateBetween 0 (max 0 (fromIntegral (length (rpcKnown servers)) - 1))
+    atomicModifyIORef' rpcServers $ \now -> let
+        chosen = pickRPCServer (fromIntegral pick) now
+      in 
+        ( chosen, maybe ( "rpc.hentaiathome.net", 80 ) (( , rpcPort now ) . BS.unpack) (rpcCurrent chosen) )
+  Just override -> pure $ case break (== ':') override of
     ( host, ':' : port ) -> ( host, fromMaybe 80 (readMaybe port) )
     ( host, _ )          -> ( host, 80 )
+
+-- | The RPC servers the server assigned (@rpc_server_ip@ and @rpc_server_port@),
+-- the one in use, and the one that last failed (official Settings.java:205-233, 623-682).
+data RPCServers
+  = RPCServers { rpcKnown      :: ![ ByteString ]
+               , rpcPort       :: !Int
+               , rpcCurrent    :: !(Maybe ByteString)
+               , rpcLastFailed :: !(Maybe ByteString)
+               }
+  deriving ( Eq, Show )
+
+rpcServers :: IORef RPCServers
+rpcServers = unsafePerformIO $ newIORef (RPCServers [] 80 Nothing Nothing)
+
+{-# NOINLINE rpcServers #-}
+
+useRPCServers :: HathSettings -> IO ()
+useRPCServers settings = atomicModifyIORef'_ rpcServers $ \servers -> servers
+  { rpcKnown   = known
+  , rpcPort    = rpcServerPort settings
+  , rpcCurrent = mfilter (`elem` known) (rpcCurrent servers)
+  }
+  where
+    -- the addresses come as ::ffff:a.b.c.d; we connect over IPv4
+    known
+      = [ v4 | ip <- rpcServerIPs settings, let v4 = fromMaybe ip (BS.stripPrefix "::ffff:" ip)
+             , isJust (parseIPv4 v4) ]
+
+pickRPCServer :: Int -> RPCServers -> RPCServers
+pickRPCServer n servers
+  | isJust (rpcCurrent servers) = servers
+  | otherwise = servers { rpcCurrent = candidates !!? (n `mod` max 1 (length candidates)) }
+  where
+    candidates = case filter ((/= rpcLastFailed servers) . Just) (rpcKnown servers) of
+      [] -> rpcKnown servers
+      others -> others
+
+failedRPCServer :: ByteString -> RPCServers -> RPCServers
+failedRPCServer host servers
+  | rpcCurrent servers == Just host = servers { rpcCurrent = Nothing, rpcLastFailed = Just host }
+  | otherwise = servers
+
+-- | Let the server that failed be picked again, so that the load evens out once
+-- it is back (official HentaiAtHomeClient.java:305-308, every 4 hours).
+forgetRPCServerFailure :: IO ()
+forgetRPCServerFailure = atomicModifyIORef'_ rpcServers $ \servers -> case rpcLastFailed servers of
+  Nothing -> servers
+  Just _  -> servers { rpcCurrent = Nothing, rpcLastFailed = Nothing }
 
 -- | How long to wait for a reply, connecting included. The official client
 -- waits up to an hour; a reader waiting on @srfetch@ would not.
@@ -168,7 +231,7 @@ request endpoint act add = do
   reply <- embed $ do
     ( host, port ) <- rpcServer
     time <- serverNow
-    exchange
+    outcome <- exchange
       HC.defaultRequest
       { HC.host = BS.pack host
       , HC.port = port
@@ -177,6 +240,10 @@ request endpoint act add = do
       , HC.requestHeaders = outgoingHeaders [ ( "Connection", "Close" ) ]
       , HC.responseTimeout = HC.responseTimeoutMicro rpcTimeoutMicros
       }
+    -- what the official client takes for no response (ServerResponse.java:60-76)
+    when (either (const True) ("TEMPORARILY_UNAVAILABLE" `BS.isPrefixOf`) outcome)
+      $ atomicModifyIORef'_ rpcServers (failedRPCServer (BS.pack host))
+    pure outcome
   fromEither reply
 
 -- | Cap plain-HTTP RPC replies (FileDownloader.java:186).
@@ -244,7 +311,22 @@ serverStat = do
 clientLogin :: Members '[ RPC, Error HathError, Log Message, Embed IO ] r => Sem r HathSettings
 clientLogin = do
   logInfo "Logging in"
-  parseSettings defaultHathSettings <$> settingsPayload "client_login"
+  settings <- parseSettings defaultHathSettings <$> settingsPayload "client_login"
+  settings <$ embed (useRPCServers settings)
+
+-- | What to say when login fails, and how many seconds to wait before exiting:
+-- a supervisor that restarts us at once would have us refused for restarting
+-- too often (official ServerHandler.java:244-266), and then blocked 15 minutes.
+loginFailure :: HathError -> ( Int, Text )
+loginFailure = \case
+  RequestFailure status
+    | "FAIL_STARTUP_LOOP" `T.isPrefixOf` status -> ( 900
+                                                    , "The server detected that the client is stuck in a startup loop, and has blocked it for 15 minutes. Fix whatever is preventing the client from starting; it exits in 15 minutes."
+                                                    )
+    | "FAIL_UNSUPPORTED_LOCATION" `T.isPrefixOf` status -> ( 5
+                                                            , "The client appears to be located in a country that H@H does not support."
+                                                            )
+  failure -> ( 5, [i|Unable to log in (#{failure}), exiting...|] )
 
 -- | Tell the server we are listening. It tests our port before it answers.
 clientStart :: Members '[ RPC, Error HathError ] r => Sem r ()
@@ -278,13 +360,17 @@ clientStop = void $ payload =<< callRPC "client_stop" ""
 stillAlive :: Members '[ RPC, Error HathError ] r => Sem r ()
 stillAlive = void $ payload =<< callRPC "still_alive" ""
 
--- | Whether a failed still_alive means we must shut down: the server answers
--- @TERM_BAD_NETWORK@ to a client it cannot reach (official CakeSphere.run). Any
--- other failure waits for the next heartbeat.
-toldToStop :: HathError -> Bool
+data Stop = BadNetwork | NotLoggedIn
+  deriving ( Eq, Show )
+
+-- | Reason a failed 'stillAlive' requires shutdown: @TERM_BAD_NETWORK@
+-- (official CakeSphere.run) or @FAIL_NOT_LOGGED_IN@ (session lost).
+toldToStop :: HathError -> Maybe Stop
 toldToStop = \case
-  RequestFailure status -> "TERM_BAD_NETWORK" `T.isPrefixOf` status
-  _ -> False
+  RequestFailure status
+    | "TERM_BAD_NETWORK" `T.isPrefixOf` status -> Just BadNetwork
+    | "FAIL_NOT_LOGGED_IN" `T.isPrefixOf` status -> Just NotLoggedIn
+  _ -> Nothing
 
 -- | Tell the server we are close to our connection limit; it then sends us
 -- fewer readers for a while (official ServerHandler.notifyOverload).
@@ -294,7 +380,9 @@ overload = void $ payload =<< callRPC "overload" ""
 -- | The settings as the server has them now, applied onto the ones we hold.
 clientSettings
   :: Members '[ RPC, Error HathError, Embed IO ] r => HathSettings -> Sem r HathSettings
-clientSettings current = parseSettings current <$> settingsPayload "client_settings"
+clientSettings current = do
+  settings <- parseSettings current <$> settingsPayload "client_settings"
+  settings <$ embed (useRPCServers settings)
 
 -- | Our TLS certificate. The server sends a PKCS#12 file whose password is the client key.
 getCertificate :: Members '[ RPC, Error HathError, Reader ClientConfig ] r

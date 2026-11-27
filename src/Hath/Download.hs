@@ -1,24 +1,60 @@
 -- | HTTP downloads matching official FileDownloader (proxy tests, gallery files).
-module Hath.Download ( fetchFile, receive ) where
+module Hath.Download ( fetchFile, receive, via ) where
 
 import qualified Data.ByteString.Char8   as BS
+import           Data.Default            ( def )
 import qualified Data.List               as List
 import           Data.String.Interpolate ( i )
 
 import           Hath.Protocol           ( outgoingHeaders )
 import           Hath.RPC                ( connectMicros, httpManager, worthRetrying )
+import           Hath.Settings           ( ImageProxy(..) )
 
+import           Network.Connection      ( ProxySettings(SockSettingsSimple) )
 import qualified Network.HTTP.Client     as HC
+import           Network.HTTP.Client.Internal ( throwHttp )
+import           Network.HTTP.Client.TLS ( mkManagerSettings )
 import           Network.HTTP.Types      ( hContentLength, statusCode )
 
 import           Relude
 
+import           System.IO.Unsafe        ( unsafePerformIO )
+
 import           UnliftIO                ( timeout, tryAny )
+
+via :: Maybe ImageProxy -> HC.Request -> IO ( HC.Manager, HC.Request )
+via proxy request = case proxy of
+  Nothing                     -> pure ( httpManager, request )
+  Just (HTTPProxy host port)  -> pure ( httpManager, request { HC.proxy = Just (HC.Proxy host port) } )
+  Just (SOCKSProxy host port) -> (, request) <$> socksManager host port
+
+-- | One manager for the SOCKS proxy last asked for; the settings can name another.
+socksManager :: String -> Int -> IO HC.Manager
+socksManager host port = readIORef socksManagers >>= \case
+  Just ( for, manager )
+    | for == ( host, port ) -> pure manager
+  _ -> do
+    let settings
+          = mkManagerSettings def (Just (SockSettingsSimple host (fromIntegral port)))
+    manager <- HC.newManager settings
+      { HC.managerRawConnection = within5s <$> HC.managerRawConnection settings
+      , HC.managerTlsConnection = within5s <$> HC.managerTlsConnection settings
+      }
+    manager <$ writeIORef socksManagers (Just ( ( host, port ), manager ))
+  where
+    within5s connect address host' port'
+      = timeout connectMicros (connect address host' port') >>= maybe (throwHttp HC.ConnectionTimeout) pure
+
+socksManagers :: IORef (Maybe ( ( String, Int ), HC.Manager ))
+socksManagers = unsafePerformIO (newIORef Nothing)
+
+{-# NOINLINE socksManagers #-}
 
 -- | Download matching FileDownloader.java:147-299: up to 3 attempts (5s connect,
 -- 10s headers/read), enforcing @max_allowed_filesize@ and skipping retries on 404/410.
-fetchFile :: Int -> HC.Request -> (Int -> ByteString -> IO ()) -> IO (Either Text Int)
-fetchFile maxAllowedFileSize request keep = go (3 :: Int)
+fetchFile
+  :: Int -> Maybe ImageProxy -> HC.Request -> (Int -> ByteString -> IO ()) -> IO (Either Text Int)
+fetchFile maxAllowedFileSize proxy request keep = go (3 :: Int)
   where
     go attemptsLeft = attempt >>= \case
       Left ( status, why )
@@ -27,9 +63,9 @@ fetchFile maxAllowedFileSize request keep = go (3 :: Int)
       Right size           -> pure (Right size)
 
     -- the length, or else the status that failed it (none if something else did) and why
-    attempt
-      = either (\e -> Left ( Nothing, describe e )) id
-      <$> tryAny (HC.withResponse sent httpManager answer)
+    attempt = do
+      ( manager, req ) <- via proxy sent
+      either (\e -> Left ( Nothing, describe e )) id <$> tryAny (HC.withResponse req manager answer)
 
     answer response = case ( statusCode (HC.responseStatus response), announced ) of
       ( status, _ )

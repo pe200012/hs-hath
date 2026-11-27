@@ -5,6 +5,7 @@
 module Hath.Cache.SQLite
   ( initializeDB
   , runCacheSQLite
+  , isEmpty
   , VerificationStats(..)
   , verifyAllFiles
   ) where
@@ -52,6 +53,9 @@ runCacheSQLite conn = interpret $ \case
 
   DeleteFile uri      -> embed
     $ execute conn "DELETE FROM files WHERE file_id = ?" (Only (renderFileURIText uri))
+
+isEmpty :: Connection -> IO Bool
+isEmpty conn = null @[] @(Only Int) <$> query_ conn "SELECT 1 FROM files LIMIT 1"
 
 data VerificationStats
   = VerificationStats { verifiedCount    :: !Int

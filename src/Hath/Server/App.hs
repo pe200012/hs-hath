@@ -27,7 +27,9 @@ data ServerAction
   = Cert
     -- ^ fetch a new certificate and serve it from now on
   | GracefulShutdown
--- ^ tell the RPC server we are leaving, let open transfers finish, then return
+    -- ^ tell the RPC server we are leaving, let open transfers finish, then return
+  | SessionLost
+-- ^ the same, then exit with a failure, so that a supervisor starts us again and we log in anew
 
 data ServerEnv
   = ServerEnv

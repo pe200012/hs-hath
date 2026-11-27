@@ -7,11 +7,16 @@ import           Data.Time.Clock.System ( SystemTime(systemSeconds), getSystemTi
 import           Hath.Config            ( ClientConfig(..), defaultClientConfig )
 import           Hath.Error             ( HathError(..) )
 import           Hath.FileURI           ( parseFileURI )
-import           Hath.RPC               ( StartFailure(..)
+import           Hath.RPC               ( RPCServers(..)
+                                        , StartFailure(..)
+                                        , Stop(..)
                                         , clientStart
+                                        , failedRPCServer
                                         , getBlacklist
+                                        , loginFailure
                                         , nextGallery
                                         , overload
+                                        , pickRPCServer
                                         , runRPCIO
                                         , startFailure
                                         , toldToStop
@@ -89,12 +94,42 @@ rpcSpecs = describe "RPC" $ after_ useOurClock $ do
       $ \failure -> startFailure 443 failure `shouldSatisfy` (not . refused)
 
   describe "a failed still_alive" $ do
-    it "stops the client on TERM_BAD_NETWORK"
-      $ toldToStop (RequestFailure "TERM_BAD_NETWORK") `shouldBe` True
+    it "stops the client on TERM_BAD_NETWORK and FAIL_NOT_LOGGED_IN" $ do
+      toldToStop (RequestFailure "TERM_BAD_NETWORK") `shouldBe` Just BadNetwork
+      toldToStop (RequestFailure "FAIL_NOT_LOGGED_IN") `shouldBe` Just NotLoggedIn
 
     it "waits for the next one otherwise"
       $ map toldToStop [ RequestFailure "FAIL", TransportError "HTTP 500", EmptyResponse ]
-      `shouldBe` [ False, False, False ]
+      `shouldBe` [ Nothing, Nothing, Nothing ]
+
+  describe "a failed login" $ do
+    it "waits out the 15 minute block of a startup loop"
+      $ fst (loginFailure (RequestFailure "FAIL_STARTUP_LOOP")) `shouldBe` 900
+
+    it "waits 5 s otherwise" $ map
+      (fst . loginFailure)
+      [ RequestFailure "FAIL_UNSUPPORTED_LOCATION", RequestFailure "FAIL", TransportError "HTTP 500" ]
+      `shouldBe` [ 5, 5, 5 ]
+
+  describe "the RPC server" $ do
+    let servers = RPCServers [ "192.0.2.1", "192.0.2.2", "192.0.2.3" ] 80 Nothing Nothing
+
+    it "is one of those assigned, kept until it fails" $ do
+      let picked = pickRPCServer 1 servers
+      rpcCurrent picked `shouldBe` Just "192.0.2.2"
+      rpcCurrent (pickRPCServer 0 picked) `shouldBe` Just "192.0.2.2"
+
+    it "is never the one that failed last, while there are others" $ do
+      let failed = failedRPCServer "192.0.2.2" (pickRPCServer 1 servers)
+      rpcCurrent failed `shouldBe` Nothing
+      forM_ [ 0 .. 5 ] $ \n -> rpcCurrent (pickRPCServer n failed) `shouldNotBe` Just "192.0.2.2"
+
+    it "stays the one that failed when it is the only one" $ do
+      let only = RPCServers [ "192.0.2.1" ] 80 Nothing (Just "192.0.2.1")
+      rpcCurrent (pickRPCServer 0 only) `shouldBe` Just "192.0.2.1"
+
+    it "is none until some are assigned"
+      $ rpcCurrent (pickRPCServer 0 (RPCServers [] 80 Nothing Nothing)) `shouldBe` Nothing
 
   describe "overload" $ it "is sent as act=overload" $ do
     seen <- newIORef []
