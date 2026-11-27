@@ -4,91 +4,159 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
-# only the release job writes; the build job runs other people's actions
 permissions:
   contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   build:
     strategy:
       matrix:
-        # oldest supported runner, so the binaries run on older glibc (22.04 = 2.35)
-        os: [ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          # avoid QEMU
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
 
     steps:
-      - uses: actions/checkout@v2
+      - name: Short commit
+        id: commit
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        run: sudo apt install libsqlite3-dev
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Setup LLVM
-        uses: ZhongRuoyu/setup-llvm@eea6238baf53d41c1615923680d7a738da584318 # v0.2.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.ref_type == 'tag'
         with:
-          llvm-version: 19
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Stack
-        run: |
-          curl -sSL https://get.haskellstack.org/ | sh -s - -f
-
-      - uses: actions/cache@v4
-        if: runner.os != 'macOS'
+      - name: Labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          path: |
-            ~/.stack
-            .stack-work
-          key: ${{ runner.os }}-stack-${{ matrix.plan.ghc }}-${{ hashFiles('stack-release.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-stack-${{ matrix.plan.ghc }}-
-            ${{ runner.os }}-stack-
+          images: ${{ env.IMAGE }}
 
-      - name: Build
-        run: |
-          stack install --stack-yaml stack-release.yaml --local-bin-path ./bin/
-
-      - name: Compress binaries (Unix)
-        if: runner.os != 'Windows'
-        uses: crazy-max/ghaction-upx@db8cc9515a4a7ea1b312cb82fbeae6d716daf777 # v3.2.0
+      - name: Image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          version: latest
-          files: ./bin/*
-          args: -fq
+          platforms: linux/${{ matrix.arch }}
+          build-args: HATH_BUILD_COMMIT=${{ steps.commit.outputs.short }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.ref_type == 'tag' }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Binaries
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          platforms: linux/${{ matrix.arch }}
+          build-args: HATH_BUILD_COMMIT=${{ steps.commit.outputs.short }}
+          target: binaries
+          outputs: type=local,dest=bin
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.arch }}
 
       - name: Package binaries
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          version="${GITHUB_REF#refs/tags/}"
           cd bin
-          tar -czf ../hs-hath-${version}-${{ matrix.os }}.tar.gz *
+          tar -czf "../hs-hath-${GITHUB_REF_NAME}-linux-${ARCH}.tar.gz" -- *
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: hs-hath-${{ matrix.os }}
-          path: "hs-hath-*.tar.gz"
+          name: binaries-${{ matrix.arch }}
+          path: hs-hath-*.tar.gz
+
+      - name: Digest
+        if: github.ref_type == 'tag'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+
+  image:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+
+      - name: Push multi-arch manifest
+        working-directory: digests
+        run: |
+          mapfile -t names < <(jq -r '(.tags[] | "--tag=" + .), (.annotations[] | "--annotation=" + .)' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${names[@]}" "${sources[@]}"
 
   release:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: binaries-*
           merge-multiple: true
 
       - name: List assets
         id: asset_names
-        run: |
-          cd artifacts
-          assets=$(ls hs-hath-*.tar.gz | tr '\n' ' ')
-          echo "LIST=${assets}" >> $GITHUB_OUTPUT
+        run: echo "LIST=$(ls artifacts/hs-hath-* | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Check if pre-release
         id: is_pre_release
@@ -109,5 +177,4 @@ jobs:
           CHANGELOG_FILE: "CHANGELOG.md"
           ALLOW_EMPTY_CHANGELOG: "false"
         with:
-          args: |
-            artifacts/${{ steps.asset_names.outputs.LIST }}
+          args: ${{ steps.asset_names.outputs.LIST }}

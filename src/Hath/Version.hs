@@ -1,6 +1,6 @@
 {-# LANGUAGE TemplateHaskell #-}
 
--- | What this binary was built from, fixed when this module is compiled.
+-- | Build commit and timestamp embedded at compile time.
 module Hath.Version ( versionInfo ) where
 
 import           Control.Exception   ( catch )
@@ -23,13 +23,16 @@ versionInfo
     , "Build Date:   " <> date
     ]
   where
-    -- "unknown" when the build does not run in a git checkout
     commit :: Text
     commit
       = T.strip
         $( runIO
-          (readProcess "git" [ "rev-parse", "--short=7", "HEAD" ] "" `catch` \(_ :: SomeException)
-           -> pure "unknown")
+          (lookupEnv "HATH_BUILD_COMMIT"
+           >>= maybe
+             (readProcess "git" [ "rev-parse", "--short=7", "HEAD" ] "" `catch` \(_ :: SomeException)
+              -> pure "unknown")
+             pure
+           . mfilter (not . null))
         >>= stringE
         )
 

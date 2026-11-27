@@ -2,19 +2,21 @@
 
 A [Hentai@Home](https://ehwiki.org/wiki/Hentai@Home) client written in Haskell, also on [Hackage](https://hackage.haskell.org/package/hs-hath).
 
-It caches files on the local disk, in an SQLite database, or in S3-compatible storage (such as Cloudflare R2), uses Dhall for configuration, and exposes Prometheus metrics at `/metrics`.
+Supports local disk, SQLite, and S3-compatible (e.g. Cloudflare R2) cache backends, Dhall configuration, and Prometheus metrics at `/metrics`.
 
-## Getting Started
+## Getting started
+
+Static Linux binaries (`amd64`, `arm64`) are available on [GitHub Releases](https://github.com/pe200012/hs-hath/releases). If you use a prebuilt binary, skip step 1 below.
 
 ### Prerequisites
 
 * [Stack](https://docs.haskellstack.org/)
 * SQLite 3
-* The `openssl` command, only to run the test suite and `hath-bench`, which create certificates with it
+* `openssl` (only for the test suite and `hath-bench`)
 
 ### Installation
 
-1. Build the project:
+1. Build:
    ```sh
    stack build
    ```
@@ -33,23 +35,21 @@ It caches files on the local disk, in an SQLite database, or in S3-compatible st
        , r2Config = None R2Config
        }
    ```
-   The example defines the record's types and defaults, so the file only names what differs. `version`, `proxy` and `lruCacheSize` are not read. `cacheBackend` is one of:
+   `version`, `proxy`, and `lruCacheSize` are ignored. `cacheBackend` accepts:
 
-   * `CacheBackendFilesystem`: files under `cachePath` (a directory) as `xxxx/<file id>`, sent straight from disk. The least recently served files are evicted to stay under the disk limit set on the H@H settings page.
-   * `CacheBackendSQLite`: files stored in the database file at `cachePath`. Nothing is evicted, and every cached file is checked against its hash at start unless `--skip-startup-verify` is given.
-   * `CacheBackendR2`: `r2Config = Some { r2Endpoint = "https://<account id>.r2.cloudflarestorage.com", r2Bucket = "<bucket>" }`, with `R2_ACCESS_KEY` and `R2_SECRET_KEY` in the environment. A hit is answered with a redirect to a presigned link; nothing is evicted.
+   * `CacheBackendFilesystem`: stores files as `<cachePath>/xxxx/<file id>` and serves them directly from disk, evicting the least recently served files to stay under the H@H disk limit.
+   * `CacheBackendSQLite`: stores files in the SQLite database at `cachePath`. No eviction; verifies all hashes on startup unless `--skip-startup-verify` is passed.
+   * `CacheBackendR2`: sets `r2Config = Some { r2Endpoint = "https://<account id>.r2.cloudflarestorage.com", r2Bucket = "<bucket>" }` with `R2_ACCESS_KEY` and `R2_SECRET_KEY` in the environment. Serves hits via presigned redirects; no eviction.
 
 ## Usage
-
-Run the client:
 
 ```sh
 stack exec hs-hath
 ```
 
-The configuration is read from `./client-login`; `-c FILE` names another file. `stack exec hs-hath -- --help` lists the other options.
+Reads `./client-login` by default (`-c FILE` to override). Run `hs-hath --help` for all options.
 
-Prometheus metrics are served at `/metrics`, and the settings the server assigned at `/admin/settings`, once `HATH_METRICS_TOKEN` is set in the environment (any long random string, for example from `openssl rand -hex 32`). A request must send it as `Authorization: Bearer <token>`; in Prometheus:
+Set `HATH_METRICS_TOKEN` (e.g. `openssl rand -hex 32`) to enable `/metrics` and `/admin/settings` with `Authorization: Bearer <token>`. Both endpoints return 404 when unset.
 
 ```yaml
 scrape_configs:
@@ -61,17 +61,30 @@ scrape_configs:
       - targets: ["<host>:<port>"]
 ```
 
-Without the variable both paths answer 404, like any path the official client does not have.
+## Docker
 
-## Notes & Caveats
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pe200012/hs-hath`. Run with [`compose.yaml`](compose.yaml):
 
-* **Memory usage**: Not optimized yet — expect ~200 MiB RAM on average.
-* **S3 / Cloudflare R2**: The object store must return `ETag`, `Content-Length`, and `Last-Modified` headers; missing `ETag` will fail cache writes.
-* **Reverse proxy**: Run with `--trust-proxy-headers`, which takes the reader's address from `X-Forwarded-For` when the proxy is on a loopback or private address. Flood control then counts readers, and server commands (`/servercmd/`) are taken from the RPC servers' addresses only. The connection limit sees only the peer's address and never refuses a local one, so it does not apply to a proxy on a local address.
-* **Tunnels** (rathole, frp, a plain port forward that rewrites the source): hs-hath sees every connection come from a local address and cannot tell readers apart, so neither flood control nor the connection limit applies; limit connections where the tunnel meets the internet. A server command from a local address is accepted on its key alone.
-* **Start-up**: If the server refuses `client_start` because another client is connected or the client id is in use, hs-hath exits. After any other failure (for example `FAIL_CONNECT_TEST`) it stays up without announcing itself, as the official client does, so that the port can be tested; restart it once the cause is fixed. A certificate with less than 24 h left is refused at start.
-* **Galleries** are saved as `<downloadDir>/<title> [<gid>]`, or `[<gid>-<xres>x]` for a resized one, and `galleryinfo.txt` is written once all of a gallery's files are there.
+```sh
+mkdir cache download
+cp client-login.example client-login   # set clientId and key
+echo HATH_PORT=443 > .env              # port from your H@H settings page
+docker compose up -d
+```
+
+For `docker run`, pass `-p <port>:<port>`, `--stop-timeout 45` (graceful shutdown takes up to 30s), and `-u <uid>:<gid>` matching the host files (default uid is `65532`).
+
+Local builds: `docker build .` builds the image; `docker build --target binaries --output dist .` extracts the static binary into `dist/`.
+
+## Notes
+
+* Memory usage: expect ~200 MiB RAM on average.
+* S3 / Cloudflare R2: the store must return `ETag`, `Content-Length`, and `Last-Modified`; a missing `ETag` fails cache writes.
+* Reverse proxy: pass `--trust-proxy-headers` to read client IPs from `X-Forwarded-For` when the proxy is on a loopback or private address. Flood control tracks end-user IPs and `/servercmd/` is restricted to RPC servers. The connection limit checks the TCP peer address and exempts local peers, so it does not apply behind a local proxy.
+* Tunnels (rathole, frp, port forwarding that rewrites source IP): every connection arrives from a local address, so flood control and connection limits do not apply and `/servercmd/` is authenticated by key alone. Rate-limit at the tunnel ingress.
+* Startup: `hs-hath` exits if `client_start` fails with another client connected or client ID in use. On other errors (e.g. `FAIL_CONNECT_TEST`), it stays running without announcing itself so the port can be tested. Certificates with less than 24h remaining are rejected at startup.
+* Galleries: saved under `<downloadDir>/<title> [<gid>]` (or `[<gid>-<xres>x]` when resized), with `galleryinfo.txt` written once all files complete.
 
 ## License
 
-Distributed under the GPL-3.0 License. See [`LICENSE`](LICENSE).
+GPL-3.0. See [`LICENSE`](LICENSE).

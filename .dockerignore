@@ -1,0 +1,10 @@
+*
+!app/
+!src/
+!test/
+!vendor/
+!package.yaml
+!stack-release.yaml
+!README.md
+!CHANGELOG.md
+!LICENSE

@@ -4,6 +4,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to the
 [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
+## [Unreleased]
+
+### Added
+- Multi-arch Docker image (`ghcr.io/pe200012/hs-hath`, `linux/amd64` and `linux/arm64`) on distroless nonroot, plus `compose.yaml`
+- `--version` reads `HATH_BUILD_COMMIT` at compile time when set
+
+### Changed
+- Release archives ship only `hs-hath` and `LICENSE` (build `migrate-to-r2` and `hath-bench` from source); Linux builds are static musl binaries for `amd64` and `arm64` without UPX
+
+### Removed
+- `service/` (personal VPN/tunnel Dockerfile and compose file)
+
 ## [1.3.0] - 2026-11-18
 
 ### Upgrade notes

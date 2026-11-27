@@ -1,0 +1,25 @@
+services:
+  hs-hath:
+    image: ghcr.io/pe200012/hs-hath:1
+    restart: unless-stopped
+    ports:
+      - "${HATH_PORT:?set HATH_PORT in .env to the port on your H@H settings page}:${HATH_PORT}"
+    user: ${HATH_USER:-1000:1000}
+    volumes:
+      - ./client-login:/hath/client-login:ro
+      - ./cache:/hath/cache
+      - ./download:/hath/download
+    environment:
+      - HATH_METRICS_TOKEN
+      - R2_ACCESS_KEY
+      - R2_SECRET_KEY
+      # - GHCRTS=-N2  # match CPU limit if set
+    # command: [--skip-startup-verify]
+    # shutdown takes up to 30s
+    stop_grace_period: 45s
+    read_only: true
+    tmpfs: [/tmp]  # Dhall cache
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
