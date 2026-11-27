@@ -6,7 +6,7 @@ Supports local disk, SQLite, and S3-compatible (e.g. Cloudflare R2) cache backen
 
 ## Getting started
 
-Static Linux binaries (`amd64`, `arm64`) are available on [GitHub Releases](https://github.com/pe200012/hs-hath/releases). If you use a prebuilt binary, skip step 1 below.
+Prebuilt binaries for static Linux (`amd64`, `arm64`) and Windows (`x64`) are available on [GitHub Releases](https://github.com/pe200012/hs-hath/releases). If you use one, skip step 1 below. On Windows, stop the client with Ctrl+C so it notifies the server; closing the console window terminates it immediately.
 
 ### Prerequisites
 

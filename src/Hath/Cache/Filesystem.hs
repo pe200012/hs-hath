@@ -13,10 +13,9 @@ import           Control.Concurrent      ( threadDelay )
 import qualified Data.ByteString.Char8   as BS
 import           Data.String.Interpolate ( i )
 
-import           Foreign.C.Types         ( CTime(..) )
-
 import           Hath.AtomicFile         ( writeFileAtomic )
 import           Hath.Cache              ( Cache(..), CacheHit(..) )
+import           Hath.Cache.FileStatus   ( regularFile, touch )
 import           Hath.Error              ( HathError(..) )
 import           Hath.FileURI            ( FileURI(..), renderFileURIBytes )
 import           Hath.Log                ( logError )
@@ -28,7 +27,6 @@ import           Relude
 
 import           System.Directory        ( createDirectoryIfMissing, listDirectory, removeFile )
 import           System.FilePath         ( (</>), takeFileName )
-import qualified System.Posix.Files      as Posix
 
 import           UnliftIO.Exception      ( tryAny )
 
@@ -60,17 +58,17 @@ runCacheFilesystem :: Members '[ Embed IO, Log Message, Error HathError ] r
 runCacheFilesystem fs = interpret $ \case
   LookupFile uri      -> embed $ do
     let path = fileURIToPath (fsRoot fs) uri
-    tryAny (Posix.getSymbolicLinkStatus path) >>= \case
-      Right st
-        | Posix.isRegularFile st && fromIntegral (Posix.fileSize st) == fileSize uri -> do
+    tryAny (regularFile path) >>= \case
+      Right (Just ( size, _ ))
+        | size == fromIntegral (fileSize uri) -> do
           -- a hit makes the file the newest, so eviction takes it last
-          void $ tryAny $ Posix.touchFile path
+          void $ tryAny $ touch path
           pure $ Just $ LocalFile path
-        | Posix.isRegularFile st -> do
+        | otherwise -> do
           -- truncated (written in place by an older version): drop it so it gets refetched
-          void $ removeCached fs path st
+          void $ removeCached fs path size
           pure Nothing
-      _        -> pure Nothing
+      _ -> pure Nothing
 
   StoreFile uri bytes -> do
     let path = fileURIToPath (fsRoot fs) uri
@@ -82,16 +80,16 @@ runCacheFilesystem fs = interpret $ \case
 
   DeleteFile uri      -> do
     let path = fileURIToPath (fsRoot fs) uri
-    embed (tryAny (Posix.getSymbolicLinkStatus path)) >>= \case
-      Left _   -> pass
-      Right st -> embed (removeCached fs path st) >>= \case
+    embed (tryAny (regularFile path)) >>= \case
+      Right (Just ( size, _ )) -> embed (removeCached fs path size) >>= \case
         Left err -> throw $ StorageError [i|Could not delete #{path}: #{err}|]
         Right () -> pass
+      _ -> pass
 
-removeCached :: FsCache -> FilePath -> Posix.FileStatus -> IO (Either SomeException ())
-removeCached fs path st = do
+removeCached :: FsCache -> FilePath -> Int64 -> IO (Either SomeException ())
+removeCached fs path size = do
   removed <- tryAny (removeFile path)
-  whenRight_ removed $ \() -> addUsed fs (negate $ fromIntegral $ Posix.fileSize st)
+  whenRight_ removed $ \() -> addUsed fs (negate size)
   pure removed
 
 -- | Evict this far below the limit, so eviction does not run on every write:
@@ -147,10 +145,6 @@ scanCache root = do
     names <- fromRight [] <$> tryAny (listDirectory (root </> dir))
     fmap catMaybes $ forM (filter (dir `isPrefixOf`) names) $ \name -> do
       let rel = dir </> name
-      tryAny (Posix.getSymbolicLinkStatus (root </> rel)) <&> \case
-        Right st
-          | Posix.isRegularFile st -> let
-              CTime mtime = Posix.modificationTime st
-            in 
-              Just ( mtime, fromIntegral (Posix.fileSize st), toShort (encodeUtf8 rel) )
-        _        -> Nothing
+      tryAny (regularFile (root </> rel)) <&> \case
+        Right (Just ( size, mtime )) -> Just ( mtime, size, toShort (encodeUtf8 rel) )
+        _ -> Nothing

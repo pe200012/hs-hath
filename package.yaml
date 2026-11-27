@@ -54,12 +54,16 @@ dependencies:
   - tls >= 2.0 && < 2.4
   - tls-session-manager >= 0.0.5 && < 0.1
   - relude >= 1.2 && < 1.3
-  - unix >= 2.8 && < 2.9
   - unliftio >= 0.2 && < 0.3
   - wai >= 3.2 && < 3.3
   - wai-extra >= 3.1 && < 3.2
   - warp >= 3.4 && < 3.5
   - conduit >= 1.3 && < 1.4
+
+when:
+  - condition: "!os(windows)"
+    dependencies:
+      - unix >= 2.8 && < 2.9
 
 ghc-options:
   - -Wall

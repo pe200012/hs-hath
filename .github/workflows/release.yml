@@ -96,6 +96,34 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: digests/*
 
+  windows:
+    runs-on: windows-2025
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v4
+        with:
+          path: ~\AppData\Roaming\stack
+          key: windows-stack-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'package.yaml') }}
+          restore-keys: windows-stack-
+
+      # no LLVM on Windows
+      - name: Build
+        run: stack --no-terminal build hs-hath:exe:hs-hath --ghc-options=-O2 --copy-bins --local-bin-path bin
+
+      # verify no missing MSYS2 DLLs
+      - name: Start
+        run: bin\hs-hath.exe --version
+
+      - name: Package binary
+        run: Compress-Archive -Path bin\hs-hath.exe, LICENSE -DestinationPath "hs-hath-$env:GITHUB_REF_NAME-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-windows-x64
+          path: hs-hath-*.zip
+
   image:
     if: github.ref_type == 'tag'
     needs: build
@@ -139,7 +167,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

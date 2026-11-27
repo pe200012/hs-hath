@@ -9,9 +9,13 @@ and this project adheres to the
 ### Added
 - Multi-arch Docker image (`ghcr.io/pe200012/hs-hath`, `linux/amd64` and `linux/arm64`) on distroless nonroot, plus `compose.yaml`
 - `--version` reads `HATH_BUILD_COMMIT` at compile time when set
+- Windows build support and `hs-hath-<version>-windows-x64.zip` release archives (Ctrl+C and Ctrl+Break trigger graceful shutdown; closing the console window exits immediately)
+- `Hath.Cache.FileStatus` module for cross-platform file status and mtime lookups
 
 ### Changed
 - Release archives ship only `hs-hath` and `LICENSE` (build `migrate-to-r2` and `hath-bench` from source); Linux builds are static musl binaries for `amd64` and `arm64` without UPX
+- `unix` dependency is gated to non-Windows targets
+- Filesystem backend deletes blacklisted entries only if they are regular files
 
 ### Removed
 - `service/` (personal VPN/tunnel Dockerfile and compose file)

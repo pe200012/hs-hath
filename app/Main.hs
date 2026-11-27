@@ -1,3 +1,5 @@
+{-# LANGUAGE CPP #-}
+
 module Main ( main ) where
 
 import           Database.SQLite.Simple ( withConnection )
@@ -15,7 +17,11 @@ import           Hath.ServerTime        ( serverNow )
 
 import           Relude
 
+#if defined(mingw32_HOST_OS)
+import           GHC.ConsoleHandler     ( Handler(Catch), installHandler )
+#else
 import           System.Posix           ( Handler(Catch), installHandler, sigINT, sigTERM )
+#endif
 
 import           UnliftIO               ( newTChanIO, writeTChan )
 
@@ -31,8 +37,7 @@ main = do
   when (cacheBackend config == CacheBackendSQLite) $ prepareSQLiteCache options config
 
   actions <- newTChanIO
-  forM_ [ sigINT, sigTERM ] $ \signal
-    -> installHandler signal (Catch $ atomically $ writeTChan actions GracefulShutdown) Nothing
+  onStop $ atomically $ writeTChan actions GracefulShutdown
 
   runRPCIO config serverStat >>= either (`giveUp` "RPC is not available, exiting...") pure
   settings <- runRPCIO config clientLogin >>= either (`giveUp` "Unable to login, exiting...") pure
@@ -64,6 +69,14 @@ prepareSQLiteCache options config = withConnection (toString $ cachePath config)
     when (corruptedCount stats > 0)
       $ putStrLn
       $ "WARNING: " <> show (corruptedCount stats) <> " corrupted files were found and removed."
+
+-- On Windows, GHC's RTS does not catch console window close events.
+onStop :: IO () -> IO ()
+#if defined(mingw32_HOST_OS)
+onStop stop = void $ installHandler $ Catch $ const stop
+#else
+onStop stop = forM_ [ sigINT, sigTERM ] $ \signal -> installHandler signal (Catch stop) Nothing
+#endif
 
 giveUp :: Show failure => failure -> String -> IO a
 giveUp failure message = do
