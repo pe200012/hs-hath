@@ -1,7 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 
--- | The R2 backend (any S3-compatible store): hits are answered with a redirect
--- to a presigned link, so the reader fetches the file from the bucket itself.
+-- | S3-compatible / R2 cache backend; hits redirect to presigned URLs.
 module Hath.Cache.R2
   ( R2Connection(..)
   , mkR2Connection
@@ -57,8 +56,7 @@ data R2Connection
                    -- ^ Presigned links and when we stop handing them out (monotonic seconds).
                  }
 
--- | Connect with the endpoint and bucket from the config and the credentials
--- from @R2_ACCESS_KEY@ and @R2_SECRET_KEY@.
+-- | Connect using @R2_ACCESS_KEY@ and @R2_SECRET_KEY@ from the environment.
 mkR2Connection :: R2Config -> IO (Either Text R2Connection)
 mkR2Connection cfg = do
   accessKeyMay <- lookupEnv "R2_ACCESS_KEY"
@@ -73,7 +71,6 @@ mkR2Connection cfg = do
             , cvSecretKey    = SecretKey $ BA.convert (encodeUtf8 @String @ByteString secretKey)
             , cvSessionToken = Nothing
             }
-          -- the IsString instance parses the endpoint URL
           baseConnInfo = fromString $ toString $ r2Endpoint cfg
       manager <- newManager tlsManagerSettings
       minioConn <- Minio.mkMinioConn (setCreds creds $ setRegion "auto" baseConnInfo) manager
@@ -122,7 +119,6 @@ runCacheR2 conn = interpret $ \case
       Just ( expiry, link )
         | now < expiry -> pure $ Just $ Redirect link
       _ -> do
-        -- ask the bucket whether it has the object before sending anyone there
         found <- embed $ minio $ headObject bucket objectKey []
         case found of
           Right _ -> fmap Redirect <$> embed (rememberLink uri now)
@@ -147,10 +143,9 @@ runCacheR2 conn = interpret $ \case
     minio :: Minio.Minio a -> IO (Either Text a)
     minio = runR2 conn
 
-    -- Sign a link (local, no request) and reuse it for 10 min.
+    -- Valid 20m, cached 10m (minimum 10m remaining when served).
     rememberLink :: FileURI -> Double -> IO (Maybe ByteString)
     rememberLink uri now
-      -- valid 20 min, handed out for 10, so every link given lasts at least 10 min
        = minio (presignedGetObjectUrl bucket (fileURIToKey uri) 1200 [] []) >>= \case
         Left _     -> pure Nothing
         Right link -> do

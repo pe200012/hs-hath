@@ -222,9 +222,7 @@ serverLoop env certs = do
         , tlsSessionManagerConfig = Just SM.defaultConfig
         }
 
--- | Warp's exception printer, minus connections that never got past TLS:
--- scanners probing old protocols and cipher suites, and clients that connect
--- and send nothing (thousands a day). None of them reached the application.
+-- | Warp exception handler suppressing pre-app TLS handshake noise and empty disconnects.
 quietHandshakes :: Maybe Request -> SomeException -> IO ()
 quietHandshakes req e
   | Just (HandshakeFailed _) <- fromException e = pass
@@ -258,11 +256,8 @@ commands env credentials = atomically (readTChan (envActions env)) >>= \case
         | otherwise -> putStrLn "The new certificate expires within a day as well; shutting down"
       Nothing -> putStrLn "Could not get a new certificate; shutting down"
 
--- | What the official client does once client_start went through: refresh the
--- settings, delete the files blacklisted in the last three days, then, at its
--- intervals, send still_alive (110 s), delete what the last 12 hours
--- blacklisted (6 h) and look at the certificate (5 min). What ends the client
--- goes through the command channel.
+-- | Post-start periodic tasks: initial settings + 3d blacklist, then
+-- still_alive (110s), 12h blacklist (6h), and cert expiry check (5m).
 housekeeping :: ServerEnv -> IORef ( CertificateChain, PrivKey ) -> IO ()
 housekeeping env credentials = do
   logFailure refreshSettings
@@ -324,10 +319,8 @@ applyBlacklist config cache seconds = do
     Left failure -> [i|Failed to retrieve the file blacklist, will try again later: #{failure}|]
     Right count  -> [i|Blacklist: #{count} files, deleted from the cache where present|]
 
--- | End a client that client_start announced (official
--- HentaiAtHomeClient.shutdown and httpServerShutdown): client_stop, so the
--- network sends no one new; 5 s more of serving, for readers already on their
--- way; then no new connections, and up to 25 s for open ones to finish.
+-- | Graceful shutdown (HentaiAtHomeClient.shutdown / httpServerShutdown):
+-- send client_stop, keep serving 5s, stop listening, drain up to 25s.
 shutDown :: ClientConfig -> IO () -> IO () -> IO ()
 shutDown config closeListener drained = do
   runRPCIO config clientStop >>= \case

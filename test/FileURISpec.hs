@@ -10,7 +10,6 @@ import           Test.Hspec
 import           Test.Hspec.QuickCheck ( prop )
 import           Test.QuickCheck
 
--- | A file the official client would accept, with or without a resolution.
 fileURI :: Gen FileURI
 fileURI = do
   digest <- BS.pack <$> vectorOf 40 (elements ([ '0' .. '9' ] <> [ 'a' .. 'f' ]))

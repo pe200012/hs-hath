@@ -4,12 +4,10 @@ import           Relude
 
 data HathError
   = TransportError !Text
-    -- ^ The HTTP exchange with the RPC server failed, every time it was tried.
   | EmptyResponse
   | RequestFailure !Text
-    -- ^ The RPC server answered with this status instead of @OK@.
+    -- ^ Non-@OK@ status returned by the RPC server.
   | CertificateFailure !Text
-    -- ^ The PKCS#12 file from @get_cert@ could not be read.
   | StorageError !Text
   deriving ( Show, Eq )
 

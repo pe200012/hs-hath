@@ -1,6 +1,4 @@
--- | Downloads from other servers: reading a reply's body with a limit on the
--- wait for every read, and whole downloads as the official FileDownloader makes
--- them (proxy tests, gallery files).
+-- | HTTP downloads matching official FileDownloader (proxy tests, gallery files).
 module Hath.Download ( fetchFile, receive ) where
 
 import qualified Data.ByteString.Char8   as BS
@@ -17,13 +15,8 @@ import           Relude
 
 import           UnliftIO                ( timeout, tryAny )
 
--- | Download as the official FileDownloader does (FileDownloader.java:147-299):
--- up to three attempts, one right after another, each with 5 s to connect and
--- 10 s for the reply's headers and for every read. An attempt succeeds if its
--- reply has a status below 400 and announces its length, at most
--- @max_allowed_filesize@, and that many bytes arrive. @keep@ gets them chunk by
--- chunk with the offset of each, so a new attempt starts again at 0. A 404 or
--- 410 is not tried again. Right is the length, Left why the last attempt failed.
+-- | Download matching FileDownloader.java:147-299: up to 3 attempts (5s connect,
+-- 10s headers/read), enforcing @max_allowed_filesize@ and skipping retries on 404/410.
 fetchFile :: Int -> HC.Request -> (Int -> ByteString -> IO ()) -> IO (Either Text Int)
 fetchFile maxAllowedFileSize request keep = go (3 :: Int)
   where
@@ -59,10 +52,7 @@ fetchFile maxAllowedFileSize request keep = go (3 :: Int)
 
     readMicros = 10 * 1000000
 
--- | Read a body of @size@ bytes, handing each chunk to @keep@ with the offset it
--- starts at, and waiting up to @readMicros@ for every read. Left says why it
--- broke off: upstream failed or sent too little or too much, or a read waited
--- too long.
+-- | Read exactly @size@ bytes with per-read timeout @readMicros@, passing @(offset, chunk)@ to @keep@.
 receive :: Int -> Int -> HC.BodyReader -> (Int -> ByteString -> IO ()) -> IO (Either Text ())
 receive readMicros size body keep = either (Left . describe) id <$> tryAny (go 0)
   where
@@ -78,7 +68,6 @@ receive readMicros size body keep = either (Left . describe) id <$> tryAny (go 0
         | BS.length chunk > size - received -> pure $ Left [i|it sent more than #{size} bytes|]
         | otherwise -> keep received chunk >> go (received + BS.length chunk)
 
--- | Why a download failed, in http-client's words where it has them.
 describe :: SomeException -> Text
 describe e = case fromException e of
   Just (HC.HttpExceptionRequest _ content) -> show content

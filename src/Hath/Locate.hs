@@ -59,14 +59,8 @@ data Located
     -- relay the file as it arrives; it throws if the download breaks off.
   | Streamed !((ByteString -> IO ()) -> IO ())
 
--- | Look in the cache; on a miss, ask the RPC server where the file is, by the
--- @fileindex@ and @xres@ of the request and the file id as the reader asked for
--- it, and start fetching it. Left is the status the reader gets when that
--- fails (see 'openUpstream'), or 503 while the downloads under way hold all
--- they may ('bufferBudget').
---
--- Like the official client, we serve any file the server sends readers here
--- for; static ranges only matter for pruning the cache.
+-- | Cache lookup with upstream fetch fallback (serves any file routed here;
+-- static ranges only affect cache pruning). Returns 503 if 'bufferBudget' is full.
 locateResource
   :: Members
     '[ Cache
@@ -108,12 +102,8 @@ locateResource maxAllowedFileSize fileId uri ( fileIndex, xres ) = lookupFile ur
               [i|Not fetching #{uri}: the downloads under way hold #{bufferBudget `div` 1048576} MiB already|]
             pure (Left status503)
 
--- | Open the first source that answers with the file, as the official
--- ProxyFileDownloader does; the caller reads the body and must close the
--- response. Without sources the reader gets a 404. If no source will do, a 502
--- once one of them has answered, or a 500 if none could be reached: the
--- official client changes its status only for a source it connected to
--- (ProxyFileDownloader.java:71-111).
+-- | Open the first valid upstream source (ProxyFileDownloader.java:71-111).
+-- Caller must close the response. Returns 404 if no sources, 502 if one answered, 500 otherwise.
 openUpstream :: Members '[ RPC, Reader ClientConfig, Log Message, Error HathError, Embed IO ] r
              => Int
              -> ByteString
@@ -171,12 +161,8 @@ usableReply maxAllowedFileSize uri status headers
   where
     announced = readMaybe . BS.unpack =<< List.lookup hContentLength headers
 
--- | Fetch a body on a thread of its own, into a buffer of the file's size. The
--- reader relays from the buffer, and the buffer, once verified, is what the
--- cache keeps, so the file is in memory once. A reader that goes away leaves
--- the download running, as the official ProxyFileDownloader's thread does.
--- @finish@ gets the verified file, or why there is none. Nothing, with the
--- response closed, if the buffer would not fit the 'bufferBudget'.
+-- | Fetch into a shared buffer on a background thread (survives reader disconnect,
+-- matching ProxyFileDownloader). Returns 'Nothing' if 'bufferBudget' is exceeded.
 download :: FileURI
          -> HC.Response HC.BodyReader
          -> (Either Text ByteString -> IO ())
@@ -223,16 +209,12 @@ download uri response finish = mask_ $ reserve size >>= \case
 
 data Progress = Receiving !Int | Received | Broken
 
--- | What the downloads under way may hold between them. A file being fetched
--- is in memory until it is cached, and every request for it meanwhile fetches
--- it again, so without a limit one valid link, asked for often enough, takes
--- all the memory there is.
+-- | Cap total in-flight miss buffers to prevent memory exhaustion on hot misses.
 -- ponytail: a fixed 512 MiB; make it an option if a node has less to spare
 bufferBudget :: Int
 bufferBudget = 512 * 1024 * 1024
 
--- | Whether a download of @size@ bytes may start while those under way hold
--- @taken@. A file larger than the budget is fetched when nothing else is.
+-- | A single file larger than 'bufferBudget' is still allowed when nothing else is in flight.
 withinBudget :: Int -> Int -> Bool
 withinBudget taken size = taken == 0 || taken + size <= bufferBudget
 
@@ -257,10 +239,8 @@ copyInto :: ForeignPtr Word8 -> Int -> ByteString -> IO ()
 copyInto buffer offset chunk = unsafeUseAsCStringLen chunk $ \( source, len )
   -> withForeignPtr buffer $ \start -> copyBytes (start `plusPtr` offset) (castPtr source) len
 
--- | In microseconds.
 seconds :: Int -> Int
 seconds = (* 1000000)
 
--- | Lower a Sem action into IO so it can run after the request handler has returned.
 deferToIO :: Member (Final IO) r => (x -> Sem r ()) -> Sem r (x -> IO ())
 deferToIO k = withWeavingToFinal $ \s lower _ -> pure ((\x -> void (lower (k x <$ s))) <$ s)

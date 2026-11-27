@@ -1,6 +1,4 @@
--- | The cap on open connections, and the overload notice near it, as the
--- official client applies them to a connection it accepts
--- (HTTPServer.java:242-255).
+-- | Open connection cap and overload notifications (HTTPServer.java:242-255).
 module Hath.Server.ConnectionLimit ( Admission(..), admission, overloadDue, connectionLimit ) where
 
 import           Control.Concurrent       ( forkIO )
@@ -37,10 +35,7 @@ admission limit open
 overloadDue :: Double -> Maybe Double -> Bool
 overloadDue now = maybe True (< now - 30)
 
--- | Warp's 'Network.Wai.Handler.Warp.setOnOpen' and
--- 'Network.Wai.Handler.Warp.setOnClose' hooks for the limit. A refused
--- connection is closed without a reply. Near the limit, the notice runs on a
--- thread of its own, so that the connection does not wait for the RPC server.
+-- | Warp @setOnOpen@ / @setOnClose@ hooks enforcing 'maxConnections'.
 connectionLimit :: TVar HathSettings -> IO () -> IO ( SockAddr -> IO Bool, SockAddr -> IO () )
 connectionLimit settingsVar notifyOverload = do
   open <- newIORef (0 :: Int)

@@ -1,7 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 
--- | The counters behind @\/metrics@, and their rendering in the Prometheus
--- text format.
+-- | Prometheus counters and rendering for @\/metrics@.
 module Hath.Stats
   ( StatsEnv
   , newStatsEnv
@@ -46,8 +45,7 @@ data StatsEnv
   , statsDurationSum :: !(IORef Double)
   }
 
--- | Upper bounds of the request duration buckets, in seconds. A duration
--- includes sending the body, so large files land in the upper buckets.
+-- | Bucket upper bounds in seconds (includes body transfer time).
 durationBounds :: [ Double ]
 durationBounds = [ 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 ]
 
@@ -110,8 +108,7 @@ readMetrics = do
     now <- getMonotonicTime
     renderMetrics stats (round (now - statsStart stats))
 
--- | The metrics in the Prometheus text format, given the uptime in seconds.
--- They come in the order earlier versions printed them.
+-- | Render metrics in Prometheus text format, preserving legacy metric ordering.
 renderMetrics :: StatsEnv -> Int64 -> IO Text
 renderMetrics stats uptime = do
   let counter name help field = scalar "counter" name help <$> readIORef (field stats)
@@ -142,8 +139,6 @@ scalar typ name help value
     , name <> " " <> show value
     ]
 
--- | The request duration histogram, from the count of each bucket: cumulative
--- counts per upper bound (le is inclusive), then the sum and the count.
 durationHistogram :: [ Int64 ] -> Double -> Text
 durationHistogram counts total
   = unlines

@@ -89,17 +89,14 @@ handle env req = case route (Wai.rawPathInfo req) of
   AdminSettings -> tokenHolder >> ours . show <$> embed @IO (readTVarIO (envSettings env))
   Refuse status -> throw status
   where
-    -- /metrics and /admin/settings are not the official client's, and tell
-    -- what a reader has no business knowing (the RPC servers' addresses, for
-    -- one). They answer whoever sends the token; with none set, they are not there.
+    -- Private endpoints; hidden (404) unless HATH_METRICS_TOKEN is set.
     tokenHolder = case envMetricsToken env of
       Nothing    -> throw status404
       Just token -> unless (sameSecret sent ("Bearer " <> token)) $ throw status403
 
     sent        = fromMaybe "" (List.lookup hAuthorization (Wai.requestHeaders req))
 
-    -- what they say changes, so they do not carry the official client's year
-    -- of Cache-Control
+    -- Strip default 1-year Cache-Control.
     ours
       = Wai.mapResponseHeaders (filter ((/= hCacheControl) . fst))
       . bytes status200 "text/plain;charset=utf-8"
@@ -134,13 +131,8 @@ resource env headOnly fileId optionsText = do
   where
     options = parseURLParams optionsText
 
--- | @\/servercmd\/\<command>\/\<additional>\/\<time>\/\<key>@: a command from the
--- RPC server (HTTPResponse.java:230-260). Its key proves the sender: only the
--- RPC server knows ours. Like the official client, we also want it to come
--- from one of the RPC servers' addresses, as flood control sees the peer. But
--- behind a tunnel, or a proxy that does not pass addresses on, every peer is a
--- local one and the RPC server would never get through, so a local peer's
--- command is judged by its key alone.
+-- | @\/servercmd\/\<command>\/\<additional>\/\<time>\/\<key>@ (HTTPResponse.java:230-260).
+-- Requires an RPC server IP, or a local peer (tunnels/proxies) authenticated by key alone.
 serverCommand :: ServerEnv -> SockAddr -> Text -> Text -> Int -> Text -> App Wai.Response
 serverCommand env peer command additional time commandKey = do
   settings <- embed @IO (readTVarIO (envSettings env))

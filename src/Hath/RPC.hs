@@ -138,12 +138,8 @@ rpcServer = lookupEnv "HATH_RPC_HOST" <&> \case
 rpcTimeoutMicros :: Int
 rpcTimeoutMicros = 60 * 1000000
 
--- | The connections of every request we send: to the RPC server, for proxy
--- tests, to image servers. Each gives up after 'connectMicros' if it cannot
--- connect, as the official client's do (FileDownloader.java:165,
--- ProxyFileDownloader.java:86). http-client has no setting for that alone (its
--- response timeout counts the connection too), so every request sets its own
--- response timeout.
+-- | Shared HTTP manager with 'connectMicros' connect timeout (FileDownloader.java:165,
+-- ProxyFileDownloader.java:86). Each request sets its own response timeout.
 httpManager :: HC.Manager
 httpManager
   = unsafePerformIO
@@ -162,7 +158,6 @@ httpManager
 connectMicros :: Int
 connectMicros = 5 * 1000000
 
--- | One GET to the RPC server, signed with the client key and the server's time.
 request :: Members '[ Embed IO, Error HathError, Reader ClientConfig ] r
         => ByteString
         -> Text
@@ -184,15 +179,11 @@ request endpoint act add = do
       }
   fromEither reply
 
--- | The longest reply we take, as the official client reads one into memory
--- (FileDownloader.java:186). The RPC server is reached over plain HTTP: who
--- sits in between could otherwise send a reply without end.
+-- | Cap plain-HTTP RPC replies (FileDownloader.java:186).
 maxReplyBytes :: Int
 maxReplyBytes = 10485760
 
--- | Send a request and read the body of its 2xx reply. Like the official
--- FileDownloader, make up to three attempts, one right after another
--- (FileDownloader.java:147, 280-292).
+-- | Up to 3 attempts (FileDownloader.java:147, 280-292).
 exchange :: HC.Request -> IO (Either HathError ByteString)
 exchange req = go (3 :: Int)
   where
@@ -219,9 +210,7 @@ exchange req = go (3 :: Int)
 
     httpError status = ( Just status, "HTTP " <> show status )
 
--- | Whether an attempt that failed with this HTTP status (none if the exchange
--- broke off) is worth repeating. FileDownloader repeats every failure but 404
--- and 410, which HttpURLConnection reports as FileNotFoundException.
+-- | Retry all failures except 404/410 (matching FileDownloader).
 worthRetrying :: Maybe Int -> Bool
 worthRetrying = maybe True (`notElem` [ 404, 410 ])
 

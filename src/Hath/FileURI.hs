@@ -20,16 +20,14 @@ import qualified Relude
 
 data FileURI
   = FileURI { fileHash :: !ByteString
-              -- ^ SHA-1 of the content, in hex
             , fileSize :: !Int
             , fileXRes :: !Int
-              -- ^ 0, as is 'fileYRes', for an id without a resolution
+              -- ^ 0 (with 'fileYRes') when the file has no resolution.
             , fileYRes :: !Int
             , fileExt  :: !ByteString
             }
   deriving ( Eq, Ord )
 
--- | Shows the file id itself, which is what logs want.
 instance Show FileURI where
   show = toString . renderFileURIText
 

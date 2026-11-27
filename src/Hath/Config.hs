@@ -12,25 +12,22 @@ import           Dhall  ( FromDhall, ToDhall, auto, input )
 
 import           Relude
 
--- | The field names are the keys of the Dhall record, and the record must match
--- exactly, so removing or renaming a field breaks every existing config file.
--- That is why the fields nothing reads are still here.
+-- | Dhall record schema: fields must not be removed or renamed.
 data ClientConfig
   = ClientConfig
   { clientId     :: !Text
   , key          :: !Text
-    -- ^ The client key: it signs our requests and proves the server's replies.
   , version      :: !Text
-    -- ^ Not read; the build we announce is 'Hath.Protocol.clientBuild'.
+    -- ^ Unused; announced build is 'Hath.Protocol.clientBuild'.
   , proxy        :: !(Maybe ClientProxy)
-    -- ^ Not read; no request goes through a proxy.
+    -- ^ Unused.
   , downloadDir  :: !Text
   , cachePath    :: !Text
-    -- ^ A directory (Filesystem) or a database file (SQLite); R2 has no use for it.
+    -- ^ Directory (Filesystem) or database file (SQLite); unused by R2.
   , cacheBackend :: !CacheBackend
   , r2Config     :: !(Maybe R2Config)
   , lruCacheSize :: !Int64
-    -- ^ Not read.
+    -- ^ Unused.
   }
   deriving ( Show, Generic )
 
@@ -52,8 +49,7 @@ instance FromDhall CacheBackend
 
 instance ToDhall CacheBackend
 
--- | Where the bucket is. Its credentials come from the environment
--- (@R2_ACCESS_KEY@, @R2_SECRET_KEY@), not from the config file.
+-- | Bucket location; credentials come from @R2_ACCESS_KEY@ and @R2_SECRET_KEY@.
 data R2Config = R2Config { r2Endpoint :: !Text, r2Bucket :: !Text }
   deriving ( Show, Generic )
 
@@ -75,6 +71,5 @@ defaultClientConfig
   , lruCacheSize = 100 * 1024 * 1024
   }
 
--- | Evaluate a Dhall expression, usually a path such as @./client-login@.
 readClientConfig :: Text -> IO ClientConfig
 readClientConfig = input auto

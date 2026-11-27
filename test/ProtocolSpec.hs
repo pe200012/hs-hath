@@ -14,15 +14,12 @@ import           Test.Hspec
 import           Test.Hspec.QuickCheck ( prop )
 import           Test.QuickCheck
 
--- | Text free of the separators these formats use.
 word :: Gen ByteString
 word = BS.pack <$> listOf1 (elements ([ 'a' .. 'z' ] <> [ '0' .. '9' ] <> " ._/"))
 
--- | A client key, the time of a reply and its payload lines.
 reply :: Gen ( ByteString, ByteString, [ ByteString ] )
 reply = (,,) <$> word <*> (BS.pack <$> listOf1 (elements [ '0' .. '9' ])) <*> listOf word
 
--- | A reply as the 1.6.6 server signs it.
 signed :: ByteString -> ByteString -> [ ByteString ] -> ByteString
 signed clientKey time payload
   = "OK-" <> time <> "-" <> sha1Hex (time <> "-" <> clientKey <> body) <> body

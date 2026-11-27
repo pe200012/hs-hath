@@ -64,7 +64,6 @@ responseHeaders contentType len
 outgoingHeaders :: [ Header ] -> [ Header ]
 outgoingHeaders headers = headers <> [ userAgent, ( "Accept-Encoding", "" ) ]
 
--- | SHA-1 in lower-case hex, the form every H\@H signature and file id uses.
 sha1Hex :: ByteString -> ByteString
 sha1Hex = convertToBase Base16 . Crypto.hash @ByteString @SHA1
 
@@ -74,7 +73,6 @@ sha1HexText = decodeUtf8 . sha1Hex
 signature :: [ ByteString ] -> ByteString
 signature = sha1Hex . BS.intercalate "-"
 
--- | @actkey@ of an RPC request, for its @act@, @add@ and @acttime@.
 rpcActionKey :: ClientConfig -> Text -> Text -> Int64 -> Text
 rpcActionKey cfg act add time
   = decodeUtf8
@@ -109,7 +107,6 @@ rpcQuery cfg act add time
   where
     escape = BS.intercalate ";" . map (urlEncode True) . BS.split ';'
 
--- | The key the RPC server puts on a @servercmd@ request. Only it knows our key.
 serverCommandKey :: ClientConfig -> Text -> Text -> Int -> Text
 serverCommandKey cfg command additional time
   = decodeUtf8
@@ -122,7 +119,6 @@ serverCommandKey cfg command additional time
     , encodeUtf8 (key cfg)
     ]
 
--- | @testkey@ of a @\/t\/@ speed test of the given size and time.
 speedTestKey :: ClientConfig -> Int -> Int64 -> ByteString
 speedTestKey cfg size time
   = signature
@@ -133,13 +129,10 @@ speedTestKey cfg size time
     , encodeUtf8 (key cfg)
     ]
 
--- | The second half of the keystamp that lets a reader fetch a file id at a given time.
 keystampHash :: ClientConfig -> Int64 -> ByteString -> ByteString
 keystampHash cfg time fileId
   = BS.take 10 $ signature [ show time, fileId, encodeUtf8 (key cfg), "hotlinkthis" ]
 
--- | The @Hath-Request@ header that authenticates us to an image server, for a
--- file id as the reader asked for it.
 hathRequestToken :: ClientConfig -> ByteString -> ByteString
 hathRequestToken cfg fileId
   = encodeUtf8 (clientId cfg) <> "-" <> sha1Hex (encodeUtf8 (key cfg) <> fileId)
@@ -154,9 +147,7 @@ keystampValid cfg now fileId stamp = case BS.split '-' stamp of
       && sameSecret (BS.map toLower hash) (keystampHash cfg (fromIntegral issued) fileId)
   _ -> False
 
--- | Whether a key or signature we were sent is the one we computed. The
--- comparison takes as long wherever the two first differ, so the time a
--- refusal takes does not tell a forger how much of a guess was right.
+-- | Constant-time equality for keys and signatures.
 sameSecret :: ByteString -> ByteString -> Bool
 sameSecret = constEq
 

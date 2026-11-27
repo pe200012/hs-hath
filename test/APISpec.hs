@@ -15,7 +15,6 @@ import           Relude
 
 import           Test.Hspec
 
--- | What a path comes to, shown so that failures can be read.
 routed :: ByteString -> Text
 routed path = case route path of
   Favicon -> "favicon"

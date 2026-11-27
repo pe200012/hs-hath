@@ -9,7 +9,6 @@ copyright: "2024-2026 pe200012"
 extra-source-files:
   - README.md
   - vendor/*/LICENSE
-  # loaded by the tests
   - vendor/warp-tls-3.4.18/certificate.pem
   - vendor/warp-tls-3.4.18/key.pem
 
@@ -77,8 +76,7 @@ ghc-options:
   - -Wredundant-constraints
 
 internal-libraries:
-  # cryptostore-0.3.0.1 with its manual use_crypton flag baked in: tls and our
-  # code use crypton-x509 types, and a package cannot set a dependency's flag
+  # cryptostore-0.3.0.1 with use_crypton flag baked in
   hs-hath-cryptostore:
     source-dirs: vendor/cryptostore-0.3.0.1/src
     ghc-options:
@@ -94,16 +92,13 @@ internal-libraries:
       - crypton-x509 >= 1.7 && < 1.8
       - crypton-x509-validation >= 1.6 && < 1.7
 
-  # warp-tls-3.4.18 with one line added: TLS 1.2 clients without the Extended
-  # Main Secret extension may connect, which tls 2 refuses unless told
-  # otherwise. Upstream has no setting for it.
+  # warp-tls-3.4.18 patched to allow TLS 1.2 without Extended Master Secret
   hs-hath-warp-tls:
     source-dirs: vendor/warp-tls-3.4.18
     default-extensions:
       - Strict
       - StrictData
     dependencies:
-      # bounds of upstream warp-tls-3.4.18
       - wai >= 3.2 && < 3.3
       - warp >= 3.3.29 && < 3.6
       - tls >= 2.1.3 && < 2.6
@@ -172,8 +167,6 @@ internal-libraries:
         mixin:
           - hiding (Data.ByteString.Base64)
 
-# hpack ignores top-level fields that start with an underscore; this one only
-# names the list. GHC2021 already has the rest of what the code uses.
 _extensions: &extensions
   - NoImplicitPrelude
   - OverloadedStrings
@@ -187,7 +180,6 @@ library:
     - hs-hath-cryptostore
     - hs-hath-warp-tls
     - hs-hath-minio
-    # crypton-x509 gives certificate dates as hourglass's DateTime
     - hourglass >= 0.2 && < 0.3
   default-extensions: *extensions
 
@@ -239,7 +231,6 @@ tests:
   hs-hath-test:
     main: Spec.hs
     source-dirs: test
-    # the server runs threaded in production, and newer warp needs it
     ghc-options:
       - -threaded
       - -rtsopts
