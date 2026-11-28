@@ -28,6 +28,10 @@ and this project adheres to the
 - Filesystem eviction works through the directory with the oldest file instead of rescanning the whole cache
 - Library: `Hath.Cache.Filesystem` exports `openFsCache` and `evict` instead of `newFsCache` and `sweep`; `startServer` returns an `ExitCode`; `ServerOptions` has `skipStartupVerify`; `toldToStop` returns `Maybe Stop`; `locateResource` takes the settings and `fetchFile` the image proxy
 
+### Deprecated
+- `version`, `proxy` and `lruCacheSize` in `client-login`: never used; they may now be left out, draw a warning while present, and will be removed
+- Library: `Hath.Config` deprecates `version`, `proxy`, `lruCacheSize` and `ClientProxy`
+
 ### Removed
 - `service/` (personal VPN/tunnel Dockerfile and compose file)
 

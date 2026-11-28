@@ -8,28 +8,36 @@ module Hath.Config
   , readClientConfig
   ) where
 
-import           Dhall  ( FromDhall, ToDhall, auto, input )
+import qualified Data.Text    as T
+import           Data.Text.IO ( hPutStrLn )
+
+import           Dhall        ( FromDhall, ToDhall, auto, input, inputExpr )
+import           Dhall.Core   ( Expr(RecordLit) )
+import qualified Dhall.Map    as Dhall
 
 import           Relude
 
--- | Dhall record schema: fields must not be removed or renamed.
+-- | Dhall record schema: deprecate a field in 'readClientConfig' before removing or renaming it.
 data ClientConfig
   = ClientConfig
   { clientId     :: !Text
   , key          :: !Text
   , version      :: !Text
-    -- ^ Unused; announced build is 'Hath.Protocol.clientBuild'.
   , proxy        :: !(Maybe ClientProxy)
-    -- ^ Unused.
   , downloadDir  :: !Text
   , cachePath    :: !Text
     -- ^ Directory (Filesystem) or database file (SQLite); unused by R2.
   , cacheBackend :: !CacheBackend
   , r2Config     :: !(Maybe R2Config)
   , lruCacheSize :: !Int64
-    -- ^ Unused.
   }
   deriving ( Show, Generic )
+
+{-# DEPRECATED version "Unused: hs-hath announces Hath.Protocol.clientBuild. To be removed." #-}
+
+{-# DEPRECATED proxy, ClientProxy "Unused: the image proxy comes from the H@H settings page. To be removed." #-}
+
+{-# DEPRECATED lruCacheSize "Unused: there is no in-memory file cache. To be removed." #-}
 
 instance FromDhall ClientConfig
 
@@ -71,5 +79,25 @@ defaultClientConfig
   , lruCacheSize = 100 * 1024 * 1024
   }
 
+-- | Fields a @client-login@ may leave out, with the value they then take.
+deprecatedFields :: [ ( Text, Text ) ]
+deprecatedFields
+  = [ ( "version", "\"\"" )
+    , ( "proxy", "None { host : Text, port : Integer, auth : Optional { _1 : Text, _2 : Text } }" )
+    , ( "lruCacheSize", "+104857600" )
+    ]
+
+-- | Fills in the deprecated fields left out; warns on stderr about those present.
 readClientConfig :: Text -> IO ClientConfig
-readClientConfig = input auto
+readClientConfig source = do
+  present <- inputExpr source <&> \case
+    RecordLit fields -> filter (`Dhall.member` fields) (map fst deprecatedFields)
+    _ -> []
+  unless (null present)
+    $ hPutStrLn stderr
+    $ "Warning: client-login fields with no effect, to be removed in a later release: "
+    <> T.intercalate ", " present
+    <> ". Delete them, with their types and defaults (see client-login.example)."
+  input auto $ case [ name <> " = " <> value | ( name, value ) <- deprecatedFields, name `notElem` present ] of
+    []      -> source
+    missing -> "(" <> source <> ") // { " <> T.intercalate ", " missing <> " }"

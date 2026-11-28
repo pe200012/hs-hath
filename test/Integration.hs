@@ -277,8 +277,8 @@ integrationSpecs = do
       $ withFilesystemHit "ON_DISK_CONTENT"
       $ \port fileId -> do
         time <- now
-        first <- fetch port (filePath fileId time fetchable)
-        let etag = fromMaybe "" (header "ETag" first)
+        plain <- fetch port (filePath fileId time fetchable)
+        let etag = fromMaybe "" (header "ETag" plain)
         etag `shouldBe` [i|"#{T.take 40 fileId}"|]
         again <- fetchWith [ ( "If-None-Match", etag ) ] port (filePath fileId time fetchable)
         statusCode (responseStatus again) `shouldBe` 304

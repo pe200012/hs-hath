@@ -29,7 +29,6 @@ Copy `client-login.example` to `client-login` and fill it in. `hs-hath` reads `.
 in  ClientConfig::{
     , clientId = "<YOURID>"
     , key = "<YOURKEY>"
-    , version = "176"
     , downloadDir = "./download"
     , cachePath = "./cache"
     , cacheBackend = CacheBackend.CacheBackendFilesystem
@@ -37,7 +36,7 @@ in  ClientConfig::{
     }
 ```
 
-`version`, `proxy`, and `lruCacheSize` are ignored; set an image proxy on the H@H settings page instead.
+`version`, `proxy` and `lruCacheSize` are deprecated and have no effect. If your file still has them, delete them along with their types and defaults (see `client-login.example`).
 
 `cacheBackend` options:
 

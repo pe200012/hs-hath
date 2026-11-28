@@ -160,19 +160,30 @@ certificateSpecs = describe "needsRenewal" $ do
   it "has nothing to serve without a certificate"
     $ needsRenewal 0 (CertificateChain []) `shouldBe` True
 
--- | hath-bench writes its config this way.
 configSpecs :: Spec
-configSpecs = describe "ClientConfig" $ it "reads back what ToDhall writes" $ do
-  let config
-        = defaultClientConfig
-        { clientId     = "12345"
-        , key          = "a \"quoted\" key"
-        , cachePath    = "/tmp/hs-cache.db"
-        , cacheBackend = CacheBackendR2
-        , r2Config     = Just (R2Config "https://r2.example" "bucket")
-        }
-  readBack <- readClientConfig (Dhall.pretty (embed inject config))
-  show @Text readBack `shouldBe` show config
+configSpecs = describe "ClientConfig" $ do
+  -- hath-bench writes its config this way
+  it "reads back what ToDhall writes" $ do
+    let config
+          = defaultClientConfig
+          { clientId     = "12345"
+          , key          = "a \"quoted\" key"
+          , cachePath    = "/tmp/hs-cache.db"
+          , cacheBackend = CacheBackendR2
+          , r2Config     = Just (R2Config "https://r2.example" "bucket")
+          }
+    readBack <- readClientConfig (Dhall.pretty (embed inject config))
+    show @Text readBack `shouldBe` show config
+  it "reads a client-login without the deprecated fields" $ do
+    readBack <- readClientConfig
+      "{ clientId = \"1\", key = \"k\", downloadDir = \"d\", cachePath = \"c\", cacheBackend = < CacheBackendSQLite | CacheBackendR2 | CacheBackendFilesystem >.CacheBackendFilesystem, r2Config = None { r2Endpoint : Text, r2Bucket : Text } }"
+    show @Text readBack
+      `shouldBe` show defaultClientConfig { clientId     = "1"
+                                        , key          = "k"
+                                        , downloadDir  = "d"
+                                        , cachePath    = "c"
+                                        , cacheBackend = CacheBackendFilesystem
+                                        }
 
 metricsSpecs :: Spec
 metricsSpecs
