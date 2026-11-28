@@ -4,7 +4,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to the
 [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
-## [Unreleased]
+## [1.4.0] - 2026-11-29
+
+### Upgrade notes
+- **Supervisor**: on `FAIL_NOT_LOGGED_IN` from `still_alive`, the client now exits with status 1 instead of continuing; have the supervisor restart it on failure
+- **Startup**: the client now refuses to start with an empty `Filesystem` or `SQLite` cache while more than 20 static ranges are assigned, or on `Filesystem` if the disk cannot hold the cache size
+- **Image proxy**: a proxy set on the H@H settings page now takes effect; clear it there if the proxy is unreachable
+- **Release archives** no longer contain `migrate-to-r2` or `hath-bench`
+- **`client-login`**: delete `version`, `proxy` and `lruCacheSize`, with their types and defaults, to silence the warning on startup (see Deprecated)
+- **Library API**: exports and signatures changed (see Changed)
 
 ### Added
 - Multi-arch Docker image (`ghcr.io/pe200012/hs-hath`, `linux/amd64` and `linux/arm64`) on distroless nonroot, plus `compose.yaml`
@@ -29,7 +37,7 @@ and this project adheres to the
 - Library: `Hath.Cache.Filesystem` exports `openFsCache` and `evict` instead of `newFsCache` and `sweep`; `startServer` returns an `ExitCode`; `ServerOptions` has `skipStartupVerify`; `toldToStop` returns `Maybe Stop`; `locateResource` takes the settings and `fetchFile` the image proxy
 
 ### Deprecated
-- `version`, `proxy` and `lruCacheSize` in `client-login`: never used; they may now be left out, draw a warning while present, and will be removed
+- `version`, `proxy` and `lruCacheSize` in `client-login`: never used; they may now be omitted, trigger a warning if present, and will be removed
 - Library: `Hath.Config` deprecates `version`, `proxy`, `lruCacheSize` and `ClientProxy`
 
 ### Removed
