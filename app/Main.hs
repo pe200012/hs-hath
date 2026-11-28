@@ -2,8 +2,6 @@
 
 module Main ( main ) where
 
-import           Data.String.Interpolate ( i )
-
 import           Database.SQLite.Simple ( withConnection )
 
 import           Hath.CLI               ( Options(..), applyOptionsToConfig, parseOptions )
@@ -47,10 +45,10 @@ main = do
   onStop $ atomically $ writeTChan actions GracefulShutdown
 
   runRPCIO config serverStat
-    >>= either (\e -> giveUp actions 5 [i|RPC is not available (#{e}), exiting...|]) pure
+    >>= either (\e -> giveUp actions 5 ("RPC is not available (" <> show e <> "), exiting...")) pure
   settings <- runRPCIO config clientLogin >>= either (uncurry (giveUp actions) . loginFailure) pure
   certs <- runRPCIO config getCertificate
-    >>= either (\e -> giveUp actions 5 [i|Unable to fetch certs (#{e}), exiting...|]) pure
+    >>= either (\e -> giveUp actions 5 ("Unable to fetch certs (" <> show e <> "), exiting...")) pure
   now <- serverNow
   when (needsRenewal now (fst certs)) $ do
     putStrLn "The certificate from the server expires within a day; try again later."

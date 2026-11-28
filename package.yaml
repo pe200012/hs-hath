@@ -199,7 +199,12 @@ executables:
       - -fpedantic-bottoms
     dependencies:
       - hs-hath
-    default-extensions: *extensions
+    # no QuasiQuotes: the static release build cannot load the library to run a splice here
+    default-extensions:
+      - NoImplicitPrelude
+      - OverloadedStrings
+      - LambdaCase
+      - GADTs
 
   migrate-to-r2:
     main: Migrate.hs
